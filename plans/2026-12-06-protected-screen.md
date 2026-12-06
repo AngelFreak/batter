@@ -245,4 +245,13 @@ follow-up commit:
 Both new pins fail with the old code. After the fixes, the rebuilt backend still
 detected the fixture on both phones and cleared after Home.
 
+**Round 2, same reviewer, 2026-12-06, on commit 340345c: APPROVE.** All three
+fixes are correct, each pinned by a test that fails if it is reverted. It checked
+every window block in all four dumps: `isOnScreen=` always comes after
+`mDisplayId=`, `package=` and the first `fl=`. No regression. It had no shell in
+that run, so it read the files rather than running the tests. After that the
+author ran the whole Go suite with `-race` and the web suite; both pass. One note,
+no change asked: an empty `fl=` line would hide a later real one. No Android
+format prints that, and it fails toward "not protected".
+
 **Consensus:** reached 2026-12-06. Merge is the founder's (no self-merge).

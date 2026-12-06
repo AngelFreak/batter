@@ -55,6 +55,9 @@ tools) was installed on both phones for the check.
 GLM's code review (APPROVE, three nits) is recorded in the plan. The fixes were
 rebuilt and rechecked on both phones over the API. The fixture app was then
 uninstalled from both phones (`pm list packages` is empty on each).
+After the fixes: `go vet ./...` and `go test -race ./...` pass across every
+package, and all 135 web tests pass. GLM's second review approved the fix
+commit.
 
 ## Not done here
 
