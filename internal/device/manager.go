@@ -64,6 +64,11 @@ type Manager struct {
 	scrcpyVersion    string
 	screenshotCache  *ScreenshotCache
 	logger           *slog.Logger
+	// protected maps serial to the app behind a protected window, as the
+	// latest protected-screen round found it (see protected.go). It has its
+	// own lock, never held together with mu.
+	protectedMu sync.Mutex
+	protected   map[string]string
 }
 
 // NewManager creates a new device manager.
@@ -133,6 +138,8 @@ func (m *Manager) ListDevices(ctx context.Context) ([]DeviceInfo, error) {
 		return nil, err
 	}
 
+	protected := m.protectedApps()
+
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
@@ -151,6 +158,7 @@ func (m *Manager) ListDevices(ctx context.Context) ([]DeviceInfo, error) {
 		if s, ok := m.sessions[d.Serial]; ok {
 			info.HasSession = true
 			info.Width, info.Height = s.Size()
+			info.ProtectedApp = protected[d.Serial]
 		}
 		if tier, ok := m.sessionTiers[d.Serial]; ok {
 			info.SessionTier = tier
@@ -532,8 +540,12 @@ type DeviceInfo struct {
 	SessionTier    SessionTier `json:"session_tier,omitempty"`
 	// SessionQuality is the full-quality session's level (shared by all
 	// viewers; the latest choice wins).
-	SessionQuality Quality    `json:"session_quality,omitempty"`
-	LastSeenAt     *time.Time `json:"last_seen_at,omitempty"`
+	SessionQuality Quality `json:"session_quality,omitempty"`
+	// ProtectedApp names the app showing a protected (FLAG_SECURE) window on
+	// the phone's screen, which the capture shows as black. Set only while a
+	// session runs.
+	ProtectedApp string     `json:"protected_app,omitempty"`
+	LastSeenAt   *time.Time `json:"last_seen_at,omitempty"`
 	// VPNProfileID is set when the device has internet, through that profile.
 	VPNProfileID   string `json:"vpn_profile_id,omitempty"`
 	VPNProfileName string `json:"vpn_profile_name,omitempty"`

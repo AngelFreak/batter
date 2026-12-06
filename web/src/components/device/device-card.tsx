@@ -5,6 +5,8 @@ import Link from 'next/link';
 import { MoreVertical, Pencil, ShieldCheck, Trash2 } from 'lucide-react';
 import { DeviceThumbnailPlayer } from '@/lib/device-video-thumbnail';
 import { DeviceInfo, fetchScreenshot } from '@/lib/api';
+import { ProtectedChip } from '@/components/device/protected-screen';
+import { protectedScreen } from '@/lib/protected-screen';
 import { networkLabel, networkState } from '@/lib/device-network';
 import { deviceStatus, streamStatus } from '@/lib/device-status';
 import { displayName } from '@/lib/dashboard-filter';
@@ -80,6 +82,8 @@ export function DeviceCard({ device, onEdit, onDelete, onReconnect }: DeviceCard
     ...(onDelete ? [{ label: 'Delete', icon: <Trash2 />, danger: true, onSelect: () => onDelete(device.serial) }] : []),
   ];
 
+  const protectedNote = protectedScreen(device);
+
   return (
     <article className="relative flex min-w-0 flex-col border-b border-r border-vx-hairline bg-vx-surface transition-colors hover:bg-vx-elevated">
       {/* Thumbnail area */}
@@ -104,6 +108,8 @@ export function DeviceCard({ device, onEdit, onDelete, onReconnect }: DeviceCard
         {device.has_session && (
           <canvas ref={canvasRef} className={cx('absolute inset-0 h-full w-full object-contain', dim)} />
         )}
+
+        {protectedNote && <ProtectedChip note={protectedNote} className="absolute left-2 top-2" />}
 
         {streamError && (
           <div

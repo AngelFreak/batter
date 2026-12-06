@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useRouter, useParams } from 'next/navigation';
 import { LoaderCircle, MonitorOff, Play, RotateCw, Square, TriangleAlert } from 'lucide-react';
 import { DeviceViewer } from '@/components/device/device-viewer';
+import { protectedScreen } from '@/lib/protected-screen';
 import { EthernetPanel } from '@/components/device/ethernet-panel';
 import { BackButton } from '@/components/viewer/back-button';
 import { ViewerHeader } from '@/components/viewer/viewer-header';
@@ -245,7 +246,7 @@ export default function DeviceDetailPage() {
           </EmptyState>
         </div>
       ) : device?.has_session ? (
-        <DeviceViewer serial={serial} onStreamLost={ensureSession} onLiveChange={setLive} />
+        <DeviceViewer serial={serial} onStreamLost={ensureSession} onLiveChange={setLive} protectedNote={protectedScreen(device)} />
       ) : (
         <div className="flex flex-1 items-center justify-center p-4">
           <EmptyState

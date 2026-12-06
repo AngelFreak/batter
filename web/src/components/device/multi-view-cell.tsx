@@ -9,6 +9,8 @@ import { DeviceInfo } from '@/lib/api';
 import { displayName } from '@/lib/dashboard-filter';
 import { streamStatus } from '@/lib/device-status';
 import { StatusChip, cx } from '@/components/ui';
+import { ProtectedChip } from '@/components/device/protected-screen';
+import { protectedScreen } from '@/lib/protected-screen';
 
 interface MultiViewCellProps {
   device: DeviceInfo;
@@ -67,6 +69,7 @@ export function MultiViewCell({ device, active, onActivate, onDeactivate }: Mult
 
   const name = displayName(device);
   const denied = active && controlStatus === 'denied';
+  const protectedNote = protectedScreen(device);
 
   return (
     <div
@@ -86,7 +89,8 @@ export function MultiViewCell({ device, active, onActivate, onDeactivate }: Mult
           <Maximize2 size={16} aria-hidden />
         </Link>
       </div>
-      <div className="flex aspect-[9/19.5] min-h-0 flex-1 items-center justify-center overflow-hidden bg-vx-recessed nav:aspect-auto">
+      <div className="relative flex aspect-[9/19.5] min-h-0 flex-1 items-center justify-center overflow-hidden bg-vx-recessed nav:aspect-auto">
+        {protectedNote && <ProtectedChip note={protectedNote} className="absolute left-2 top-2 z-10" />}
         <canvas
           ref={canvasRef}
           className={cx('max-h-full max-w-full object-contain', !active && 'cursor-pointer')}
