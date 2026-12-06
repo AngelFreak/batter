@@ -114,14 +114,14 @@ why. Plan: `plans/2026-12-06-protected-screen.md`. Evidence screenshots:
 | Function | Evidence | Rig |
 |---|---|---|
 | Parse `dumpsys window visible`: a window on display 0, on screen, with `FLAG_SECURE` | `TestParseProtectedRealSecureDumps`: real captures of a `FLAG_SECURE` fixture app on the Pixel 8a (flag names, `SECURE`) and the Galaxy A06 (hex `81812100`) give `dk.vesperx.securefixture`. `TestParseProtectedRealDumps`: real captures with nothing protected give nothing | unit (real dumps) |
-| Parser pins: display, on-screen, `fl=` only (not `pfl=`/`sfl=`, in any order), token equality, first `fl=` line only, hex with or without `0x`, any user (`u10`), `package=` first, then the name before `/`, then "An app", topmost first, garbage | `TestParseProtectedPins`, `TestParseProtectedHexFlags`, `TestParseProtectedFlagNames` | unit |
+| Parser pins: display, on-screen, `fl=` only (not `pfl=`/`sfl=`, in any order), token equality, first `fl=` line only, hex with or without `0x` (a lone letters-only token is not hex), the block ends at `isOnScreen=` (the dump's trailer is ignored), any user (`u10`), `package=` first, then the name before `/`, then "An app", topmost first, garbage | `TestParseProtectedPins`, `TestParseProtectedHexFlags`, `TestParseProtectedFlagNames` | unit |
 | The watcher sets the field and the next clean round clears it | `TestProtectedWatcherSetsAndClears`, through `ListDevices` (the path the API uses), fake adb | fake adb |
 | A session that ends drops out within one round, however it ends | `TestProtectedWatcherDropsEndedSession`: a session removed by `cleanupDeadSessions` while the phone still shows the protected app | fake adb |
 | A stale entry is never shown for a phone without a session | `TestListDevicesHidesProtectedWithoutSession` | fake adb |
 | Rounds never overlap (no stacked adb calls on a slow phone) | `TestProtectedWatcherRoundsDoNotOverlap`: a poll 50× longer than the interval never runs twice at once | fake adb |
 | The API carries `protected_app` on list and single-device responses (`mergeDevices`) | **No automated test**: the handlers have no DB-free rig. Checked live 2026-12-06: both routes report the fixture on both phones, and none on the A06 after Home | phone (by hand) |
 | The UI message, and that it shows only during a session | `protected-screen.test.ts`; the field name and the "An app" label are tied to the Go source | unit |
-| Mutation check | Every rule above was broken in the real code one at a time (14 Go mutations, 2 web); each made a test fail | — |
+| Mutation check | Every rule above was broken in the real code one at a time (16 Go mutations, 2 web); each made a test fail | — |
 
 ### Viewpoints
 

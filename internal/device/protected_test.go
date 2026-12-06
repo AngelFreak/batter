@@ -108,6 +108,8 @@ func TestParseProtectedPins(t *testing.T) {
 		{"pfl with no fl line", block("u0 com.bank/com.bank.Main", "0", "com.bank", "      pfl=SECURE\n", "true"), "", false},
 		{"SECURE as a substring", block("u0 com.bank/com.bank.Main", "0", "com.bank", "      fl=SECURE_X NOT_SECURE\n", "true"), "", false},
 		{"SECURE only in nested params", block("u0 com.bank/com.bank.Main", "0", "com.bank", plain+"          fl=SECURE\n", "true"), "", false},
+		{"letters-only name is not hex", block("u0 com.bank/com.bank.Main", "0", "com.bank", "      fl=EEEE\n", "true"), "", false},
+		{"global trailer after the last window", block("u0 com.bank/com.bank.Main", "1", "com.bank", secure, "true") + "  mGlobalConfiguration={1.0}\n  mDisplayId=0 isOnScreen=true\n", "", false},
 		{"hex without the bit", block("u0 com.bank/com.bank.Main", "0", "com.bank", "      fl=81810100\n", "true"), "", false},
 		{"work profile user", block("u10 com.bank/com.bank.Main", "0", "com.bank", secure, "true"), "com.bank", true},
 		{"name without slash, package line", block("u0 InputMethod", "0", "com.keyboard", secure, "true"), "com.keyboard", true},
@@ -289,6 +291,7 @@ func TestProtectedWatcherRoundsDoNotOverlap(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop := m.StartProtectedWatcher(5 * time.Millisecond)
+	defer stop()
 	waitProtected(t, m, "S1", "com.wolfpack.app")
 	time.Sleep(600 * time.Millisecond)
 	stop()

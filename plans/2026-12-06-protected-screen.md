@@ -1,7 +1,7 @@
 # Plan: say when a phone's screen is protected from capture
 
 **Date:** 2026-12-06 · **Branch:** `feature/protected-screen` (worktree, from `main` @ 38f575e)
-**Status:** plan agreed (GLM APPROVE, round 2); building.
+**Status:** built and verified; code review APPROVE (GLM-5.3); awaiting founder review and merge.
 
 ## What
 
@@ -225,3 +225,24 @@ topmost is assumed to come first. It is noted in the code.
 **Presented to the founder.** The founder had already asked for this ("Yes do what we
 can", 2026-12-06, in reply to the offer of exactly this change); the build starts
 from this version.
+
+## Code review
+
+**GLM-5.3 (Z.AI) through the `glm` CLI, read-only, 2026-12-06, on commit 30cf1c3.
+VERDICT: APPROVE.** It checked the parser against all four real dumps, the lock
+rule and shutdown order, that the tests exercise the production paths, the web
+overlay and chips (pointer events, no HTML injection), the match with this plan,
+and the CHANGELOG and TEST-MAP. It found no blocking issue. Its three nits are fixed in the
+follow-up commit:
+
+1. The last window block took in the dump's global trailer. A block now stops at
+   its `isOnScreen=` line. Pinned by a test.
+2. A lone flag token was tried as hex before the name check. Names are now checked
+   first, and a lone token counts as hex only with a `0x` prefix or a digit.
+   Pinned by a test.
+3. The overlap test didn't defer the watcher's stop. It does now.
+
+Both new pins fail with the old code. After the fixes, the rebuilt backend still
+detected the fixture on both phones and cleared after Home.
+
+**Consensus:** reached 2026-12-06. Merge is the founder's (no self-merge).

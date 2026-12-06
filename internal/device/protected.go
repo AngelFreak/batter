@@ -50,7 +50,7 @@ func parseProtected(dump string) (app string, ok bool) {
 			b = protectedBlock{open: true, name: m[1]}
 			continue
 		}
-		if b.open {
+		if b.open && !b.closed {
 			b.add(line)
 		}
 	}
@@ -61,7 +61,10 @@ func parseProtected(dump string) (app string, ok bool) {
 // block.
 type protectedBlock struct {
 	open, display0, onScreen, secure, sawFlags bool
-	name, pkg                                  string
+	// closed is set at the block's "isOnScreen=" line, its last fact; what
+	// follows the last window is the dump's global trailer, not window state.
+	closed    bool
+	name, pkg string
 }
 
 func (b *protectedBlock) add(line string) {
@@ -83,8 +86,9 @@ func (b *protectedBlock) add(line string) {
 		switch {
 		case f == "mDisplayId=0":
 			b.display0 = true
-		case f == "isOnScreen=true":
-			b.onScreen = true
+		case strings.HasPrefix(f, "isOnScreen="):
+			b.onScreen = f == "isOnScreen=true"
+			b.closed = true
 		case strings.HasPrefix(f, "package=") && b.pkg == "":
 			b.pkg = strings.TrimPrefix(f, "package=")
 		}
@@ -108,15 +112,20 @@ func (b *protectedBlock) result() (string, bool) {
 // names ("NOT_FOCUSABLE SECURE ...", Pixel) or one hex word ("21002138" or
 // "0x21002138", Samsung).
 func flagsSecure(tokens []string) bool {
-	if len(tokens) == 1 {
-		hex := strings.TrimPrefix(strings.TrimPrefix(tokens[0], "0x"), "0X")
-		if v, err := strconv.ParseUint(hex, 16, 32); err == nil {
-			return v&flagSecure != 0
-		}
-	}
 	for _, t := range tokens {
 		if t == "SECURE" {
 			return true
+		}
+	}
+	// A lone hex word: it must carry a 0x prefix or a digit, so a lone flag
+	// name made of A-F letters is never read as a number.
+	if len(tokens) == 1 {
+		t := tokens[0]
+		hex := strings.TrimPrefix(strings.TrimPrefix(t, "0x"), "0X")
+		if hex != t || strings.ContainsAny(hex, "0123456789") {
+			if v, err := strconv.ParseUint(hex, 16, 32); err == nil {
+				return v&flagSecure != 0
+			}
 		}
 	}
 	return false

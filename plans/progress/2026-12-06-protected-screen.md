@@ -23,7 +23,7 @@ by a test.
 
 - Go: 9 tests in `protected_test.go`, run with `-race`; the whole suite passes.
 - Web: `protected-screen.test.ts`; 135 web tests pass; `tsc` is clean.
-- Mutation: 14 Go mutations and 2 web mutations, each caught. The first run
+- Mutation: 16 Go mutations and 2 web mutations, each caught. The first run
   missed a `pfl=` mutation, because `fl=` came first in every case. Pins were
   added with `pfl=`/`sfl=` before `fl=`, and with no `fl=` line at all.
 
@@ -49,6 +49,12 @@ tools) was installed on both phones for the check.
 - **Timing on an open viewer:** the overlay cleared 4.2 s after Home and came back
   4.6 s after reopening. The plan estimated about 8 s.
 - No page errors in any run.
+
+## Review fixes
+
+GLM's code review (APPROVE, three nits) is recorded in the plan. The fixes were
+rebuilt and rechecked on both phones over the API. The fixture app was then
+uninstalled from both phones (`pm list packages` is empty on each).
 
 ## Not done here
 
