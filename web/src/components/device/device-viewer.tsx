@@ -18,6 +18,8 @@ import { ViewerToolbar } from '@/components/viewer/viewer-toolbar';
 import { ClipboardPanel, TextBar } from '@/components/viewer/viewer-panels';
 import { isVideoFailure, videoView, type ViewerLive } from '@/components/viewer/viewer-status';
 import { DEFAULT_VIEWER_PREFS, loadViewerPrefs, saveViewerPrefs, type ViewerPrefs } from '@/lib/viewer-prefs';
+import { ProtectedOverlay } from '@/components/device/protected-screen';
+import type { ProtectedScreen } from '@/lib/protected-screen';
 
 /** How long the video may take to start before the viewer offers Retry. */
 const SLOW_START_MS = 15_000;
@@ -28,9 +30,11 @@ interface DeviceViewerProps {
   onStreamLost?: () => Promise<unknown>;
   /** Tells the page header how the stream is doing; null when the viewer goes away. */
   onLiveChange?: (live: ViewerLive | null) => void;
+  /** Set while the phone shows a protected screen, which streams black. */
+  protectedNote?: ProtectedScreen | null;
 }
 
-export function DeviceViewer({ serial, onStreamLost, onLiveChange }: DeviceViewerProps) {
+export function DeviceViewer({ serial, onStreamLost, onLiveChange, protectedNote }: DeviceViewerProps) {
   useNoSwipeNavigation();
   const toast = useToast();
   const toastRef = useRef(toast);
@@ -408,6 +412,8 @@ export function DeviceViewer({ serial, onStreamLost, onLiveChange }: DeviceViewe
               : {}),
           }}
         />
+
+        {protectedNote && !starting && !failed && <ProtectedOverlay note={protectedNote} />}
 
         {transfer && (
           <div

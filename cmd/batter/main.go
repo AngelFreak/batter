@@ -112,6 +112,7 @@ func main() {
 
 	// Start session health checker (cleans up dead sessions every 30s)
 	stopHealthCheck := dm.StartHealthChecker(30 * time.Second)
+	stopProtectedWatch := dm.StartProtectedWatcher(3 * time.Second)
 
 	// Bring up every profile: each tunnel comes up only once its kill
 	// switch is in. The single-tunnel version's config becomes "Default".
@@ -150,6 +151,7 @@ func main() {
 	stopLAN()
 	<-lanDone
 	stopHealthCheck()
+	stopProtectedWatch()
 	dm.Shutdown()
 	db.Close()
 

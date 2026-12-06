@@ -114,6 +114,9 @@ export interface DeviceInfo {
   session_tier?: 'thumbnail' | 'full';
   // Bitrate level of the full-quality session, shared by all its viewers.
   session_quality?: 'low' | 'medium' | 'high';
+  // The app showing a protected (FLAG_SECURE) window, which the capture
+  // shows black. Only while a session runs.
+  protected_app?: string;
   last_seen_at?: string;
   // Set when the phone has internet: only through this VPN profile.
   vpn_profile_id?: string;

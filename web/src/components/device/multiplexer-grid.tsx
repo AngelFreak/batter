@@ -3,6 +3,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { DeviceVideoPlayer } from '@/lib/device-video';
 import { DeviceInfo } from '@/lib/api';
+import { ProtectedChip } from '@/components/device/protected-screen';
+import { protectedScreen } from '@/lib/protected-screen';
 import { displayName } from '@/lib/dashboard-filter';
 import { streamStatus } from '@/lib/device-status';
 import { StatusChip, cx } from '@/components/ui';
@@ -42,6 +44,7 @@ function MultiplexerTile({ device, isPrimary, controlStatus, canvasRef }: Multip
   const name = displayName(device);
   // Control problems are worth a word on the tile; "connected" is the normal case.
   const controlProblem = controlStatus === 'denied' || controlStatus === 'disconnected';
+  const protectedNote = protectedScreen(device);
 
   return (
     <div
@@ -50,7 +53,8 @@ function MultiplexerTile({ device, isPrimary, controlStatus, canvasRef }: Multip
         isPrimary && 'outline outline-2 -outline-offset-2 outline-vx-accent',
       )}
     >
-      <div className="flex aspect-[9/19.5] min-h-0 flex-1 items-center justify-center overflow-hidden bg-vx-recessed nav:aspect-auto">
+      <div className="relative flex aspect-[9/19.5] min-h-0 flex-1 items-center justify-center overflow-hidden bg-vx-recessed nav:aspect-auto">
+        {protectedNote && <ProtectedChip note={protectedNote} className="absolute left-2 top-2 z-10" />}
         <canvas
           ref={localCanvasRef}
           className={cx('max-h-full max-w-full object-contain', isPrimary && 'focus-visible:outline-offset-[-2px]')}

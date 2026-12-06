@@ -102,3 +102,37 @@ All checked in the walk on 2026-11-17 unless marked. The walk checks for no side
 | Wizard | Add device | "STEP 1 OF 7", the scan lists FAKE01 | walk |
 | Reconnect modal | attention banner, then Reconnect | Opens as a dialog | walk (stubbed) |
 | Screen-lock panel | wizard prepare step | **Not reached in the walk** | — |
+
+## Protected screens (2026-12-06)
+
+An app can mark a screen `FLAG_SECURE`; Android streams it black, and Batter says
+why. Plan: `plans/2026-12-06-protected-screen.md`. Evidence screenshots:
+`plans/progress/2026-12-06-protected-screen/`.
+
+### Functions
+
+| Function | Evidence | Rig |
+|---|---|---|
+| Parse `dumpsys window visible`: a window on display 0, on screen, with `FLAG_SECURE` | `TestParseProtectedRealSecureDumps`: real captures of a `FLAG_SECURE` fixture app on the Pixel 8a (flag names, `SECURE`) and the Galaxy A06 (hex `81812100`) give `dk.vesperx.securefixture`. `TestParseProtectedRealDumps`: real captures with nothing protected give nothing | unit (real dumps) |
+| Parser pins: display, on-screen, `fl=` only (not `pfl=`/`sfl=`, in any order), token equality, first `fl=` line only, hex with or without `0x` (a lone letters-only token is not hex), the block ends at `isOnScreen=` (the dump's trailer is ignored), any user (`u10`), `package=` first, then the name before `/`, then "An app", topmost first, garbage | `TestParseProtectedPins`, `TestParseProtectedHexFlags`, `TestParseProtectedFlagNames` | unit |
+| The watcher sets the field and the next clean round clears it | `TestProtectedWatcherSetsAndClears`, through `ListDevices` (the path the API uses), fake adb | fake adb |
+| A session that ends drops out within one round, however it ends | `TestProtectedWatcherDropsEndedSession`: a session removed by `cleanupDeadSessions` while the phone still shows the protected app | fake adb |
+| A stale entry is never shown for a phone without a session | `TestListDevicesHidesProtectedWithoutSession` | fake adb |
+| Rounds never overlap (no stacked adb calls on a slow phone) | `TestProtectedWatcherRoundsDoNotOverlap`: a poll 50× longer than the interval never runs twice at once | fake adb |
+| The API carries `protected_app` on list and single-device responses (`mergeDevices`) | **No automated test**: the handlers have no DB-free rig. Checked live 2026-12-06: both routes report the fixture on both phones, and none on the A06 after Home | phone (by hand) |
+| The UI message, and that it shows only during a session | `protected-screen.test.ts`; the field name and the "An app" label are tied to the Go source | unit |
+| Mutation check | Every rule above was broken in the real code one at a time (16 Go mutations, 2 web); each made a test fail | — |
+
+### Viewpoints
+
+| Viewpoint | Reached by | What it shows | Rig |
+|---|---|---|---|
+| Viewer overlay | fixture app open, `/devices/<serial>` | "Protected screen" and the sentence naming the app, over the black picture. Shown on both phones. A click through it reached the fixture (its tap counter went 0 → 1). Cleared 4.2 s after Home, back 4.6 s after reopening | Chrome + phone |
+| Viewer, nothing protected | Home on the phone | No overlay; the home screen streams | Chrome + phone |
+| Dashboard card chip | `/dashboard` | "Protected" over each thumbnail | Chrome + phone |
+| Multi View cell chip | `/multiview` | "Protected" in each cell | Chrome + phone |
+| Multiplexer tile chip | `/multiplexer`, Select all, Start | "Protected" on both tiles | Chrome + phone |
+| Overlay hidden while starting or failed | — | **Not checked**: the overlay is suppressed in code, not seen | — |
+
+The Chrome checks used headless Chrome for Testing on runcho (the Chrome extension
+was unreachable).

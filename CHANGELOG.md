@@ -8,6 +8,16 @@ baseline §2.7.
 
 ## Unreleased
 
+### Added: the screen says when an app hides it from capture
+
+Some apps (banking, password managers, Signal with screen security) mark their
+screens as protected. Android shows such a screen as black in any capture, and
+Batter can't change that. Batter now spots it: the viewer says which app hides
+the screen and that touch and keys still reach the phone, and the dashboard,
+Multi View and the multiplexer show a "Protected" chip. It appears within about
+8 seconds of the app opening and clears as fast. DRM video (streaming apps)
+is blacked out a different way and isn't detected.
+
 ### Changed: a new look, in the VesperX brand
 
 Every screen is restyled: dark and square, with one green accent for what is
