@@ -266,6 +266,61 @@ func (e *testEnv) role(t *testing.T, user string) string {
 	return role
 }
 
+func TestAuthUsesCurrentAccountState(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	adminID := env.users["admin"]
+	token, err := env.jwt.GenerateToken(adminID, "admin", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/users", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		env.router.ServeHTTP(w, req)
+		return w
+	}
+
+	if _, err := env.db.Exec(ctx, "UPDATE users SET role = 'viewer' WHERE id = $1", adminID); err != nil {
+		t.Fatal(err)
+	}
+	if w := request(); w.Code != http.StatusForbidden {
+		t.Fatalf("old admin token after downgrade: status %d, want 403; body: %s", w.Code, w.Body.String())
+	}
+
+	if _, err := env.db.Exec(ctx, "UPDATE users SET is_active = false WHERE id = $1", adminID); err != nil {
+		t.Fatal(err)
+	}
+	if w := request(); w.Code != http.StatusUnauthorized {
+		t.Fatalf("token after account disable: status %d, want 401; body: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestPasswordResetRevokesRefreshSessions(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	targetID := env.users["viewer"]
+	if _, err := env.db.Exec(ctx, `
+		INSERT INTO auth_sessions (user_id, refresh_token_hash, expires_at)
+		VALUES ($1, 'test-refresh-hash', now() + interval '1 day')
+	`, targetID); err != nil {
+		t.Fatal(err)
+	}
+
+	w := env.do(t, "admin", http.MethodPut, "/api/v1/users/"+targetID+"/password", `{"new_password":"new-password"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("password reset: status %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+	var sessions int
+	if err := env.db.QueryRow(ctx, "SELECT count(*) FROM auth_sessions WHERE user_id = $1", targetID).Scan(&sessions); err != nil {
+		t.Fatal(err)
+	}
+	if sessions != 0 {
+		t.Fatalf("refresh sessions after password reset = %d, want 0", sessions)
+	}
+}
+
 func TestDeviceRoutesEnforcePermissionLevels(t *testing.T) {
 	env := newTestEnv(t)
 	base := "/api/v1/devices/" + testSerial
@@ -765,5 +820,140 @@ func TestDeviceListPollingSharesOneADBRun(t *testing.T) {
 	b, _ := os.ReadFile(calls)
 	if n := strings.Count(string(b), "devices -l"); n != 1 {
 		t.Fatalf("%d `adb devices` runs for 20 concurrent polls, want 1", n)
+	}
+}
+
+// tunnelScript is a scripted network for VPN health: per interface, the
+// latest handshake and tx counter its `wg show dump` reports.
+type tunnelScript struct {
+	mu  sync.Mutex
+	now time.Time
+	hs  map[string]time.Time // iface -> latest handshake
+	tx  map[string]int64
+}
+
+func (s *tunnelScript) clock() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.now
+}
+
+func (s *tunnelScript) run(_ context.Context, _, name string, args ...string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cmd := name + " " + strings.Join(args, " ")
+	switch {
+	case strings.HasPrefix(cmd, "ip -o link show "):
+		return []byte("5: " + args[3] + ": <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420\n"), nil
+	case strings.HasPrefix(cmd, "wg show ") && strings.HasSuffix(cmd, " dump"):
+		iface := args[1]
+		return []byte(fmt.Sprintf("PRIV\tPUB\t51820\toff\n%s\t(none)\t192.0.2.1:51820\t0.0.0.0/0\t%d\t0\t%d\toff\n",
+			vpnTestPeer, s.hs[iface].Unix(), s.tx[iface])), nil
+	}
+	return nil, nil
+}
+
+// step advances the clock to t0+secs and sets the interfaces' counters.
+func (s *tunnelScript) step(t0 time.Time, secs int, set map[string][2]int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.now = t0.Add(time.Duration(secs) * time.Second)
+	for iface, v := range set {
+		s.hs[iface] = t0.Add(time.Duration(v[0]) * time.Second)
+		s.tx[iface] = v[1]
+	}
+}
+
+func TestDevicesFlagPhonesOnADeadTunnel(t *testing.T) {
+	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	script := &tunnelScript{now: t0, hs: map[string]time.Time{}, tx: map[string]int64{}}
+	var svc *vpn.Service
+	env := newTestEnv(t, func(s *envSetup) {
+		s.vpn.Run, s.vpn.Now = script.run, script.clock
+		svc = s.vpn
+	})
+	ctx := context.Background()
+	dead := env.createProfile(t, "PL1")  // wg0
+	alive := env.createProfile(t, "PL2") // wg1
+	if _, err := env.db.Exec(ctx, "UPDATE devices SET vpn_profile_id = $1 WHERE serial = $2", dead, testSerial); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.db.Exec(ctx, "INSERT INTO devices (serial, vpn_profile_id) VALUES ('OTHERPHONE', $1)", alive); err != nil {
+		t.Fatal(err)
+	}
+
+	// wg0's server stops answering after the handshake at 1000 s while its
+	// phone keeps sending; wg1 keeps handshaking.
+	for _, r := range []struct {
+		secs     int
+		wg0, wg1 [2]int64 // handshake second, tx
+	}{
+		{1000, [2]int64{1000, 1000}, [2]int64{1000, 1000}},
+		{1190, [2]int64{1000, 1000}, [2]int64{1185, 2000}},
+		{1220, [2]int64{1000, 1148}, [2]int64{1215, 3000}},
+		{1250, [2]int64{1000, 1296}, [2]int64{1245, 4000}},
+	} {
+		script.step(t0, r.secs, map[string][2]int64{"wg0": r.wg0, "wg1": r.wg1})
+		if !svc.CheckHealth(ctx) {
+			t.Fatalf("CheckHealth at %ds skipped", r.secs)
+		}
+	}
+
+	type dev struct {
+		Serial  string `json:"serial"`
+		VPNDown bool   `json:"vpn_down"`
+	}
+	list := func(user string) map[string]bool {
+		w := env.do(t, user, "GET", "/api/v1/devices", "")
+		var body struct {
+			Devices []dev `json:"devices"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil {
+			t.Fatalf("%s: list: %d %s", user, w.Code, w.Body.String())
+		}
+		out := map[string]bool{}
+		for _, d := range body.Devices {
+			out[d.Serial] = d.VPNDown
+		}
+		return out
+	}
+	if got := list("admin"); !got[testSerial] || got["OTHERPHONE"] {
+		t.Errorf("admin sees vpn_down %v, want only %s", got, testSerial)
+	}
+	if got := list("viewer"); len(got) != 1 || !got[testSerial] {
+		t.Errorf("viewer with access sees %v, want %s flagged", got, testSerial)
+	}
+	if got := list("stranger"); len(got) != 0 {
+		t.Errorf("viewer without access sees %v, want nothing", got)
+	}
+	w := env.do(t, "viewer", "GET", "/api/v1/devices/"+testSerial, "")
+	var one dev
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &one) != nil || !one.VPNDown {
+		t.Errorf("GET device: %d %s, want vpn_down", w.Code, w.Body.String())
+	}
+
+	// Admins see why; names stay names only.
+	w = env.do(t, "admin", "GET", "/api/v1/vpn/profiles/"+dead, "")
+	var p struct {
+		Tunnel struct {
+			State         string `json:"state"`
+			Reason        string `json:"reason"`
+			LastHandshake string `json:"last_handshake"`
+		} `json:"tunnel"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Tunnel.State != "down" || p.Tunnel.Reason != "no_handshake" ||
+		p.Tunnel.LastHandshake != t0.Add(1000*time.Second).Format(time.RFC3339) {
+		t.Errorf("profile tunnel: %s", w.Body.String())
+	}
+	if w := env.do(t, "viewer", "GET", "/api/v1/vpn/profile-names", ""); strings.Contains(w.Body.String(), "tunnel") ||
+		strings.Contains(w.Body.String(), "state") {
+		t.Errorf("profile names carry health: %s", w.Body.String())
+	}
+
+	// wg0 answers again: the flag clears.
+	script.step(t0, 1280, map[string][2]int64{"wg0": {1275, 1500}, "wg1": {1275, 5000}})
+	svc.CheckHealth(ctx)
+	if got := list("admin"); got[testSerial] {
+		t.Errorf("after recovery vpn_down %v", got)
 	}
 }

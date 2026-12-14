@@ -54,6 +54,23 @@ export function deviceStatus(d: DeviceStatusInput): StatusView {
   }
 }
 
+/**
+ * Whether the phone can reach the internet: shown beside its device status
+ * (a phone can be streaming and have no internet at once). Null when there's
+ * nothing to say.
+ */
+export function vpnStatus(d: Pick<DeviceInfo, 'vpn_down' | 'vpn_profile_name'>): StatusView | null {
+  if (!d.vpn_down) return null;
+  const tunnel = d.vpn_profile_name ? `Its VPN tunnel (${d.vpn_profile_name})` : 'Its VPN tunnel';
+  return {
+    label: 'No internet: VPN down',
+    tone: 'warn',
+    icon: 'triangle',
+    hint: `${tunnel} isn't answering. It has no internet until the tunnel is back.`,
+    code: 'vpn_down',
+  };
+}
+
 /** The status codes the video, audio and control clients report. */
 export function streamStatus(code: string): StatusView {
   const v = (label: string, tone: StatusTone, icon: StatusIcon, hint = ''): StatusView => ({ label, tone, icon, hint, code });

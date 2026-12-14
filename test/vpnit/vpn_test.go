@@ -11,6 +11,9 @@
 //   - the kill switch: a profile whose tunnel is down, that is disabled, or
 //     whose server is gone gets no route out at all rather than leaking
 //     directly, and other profiles are unaffected;
+//   - tunnel health: a profile whose server stops answering is reported
+//     down (no handshake) with one warning, the other stays up, and it is
+//     reported up again when the server is back, without a re-apply;
 //   - deleting a profile unassigns its phones and removes its routing;
 //   - without a phone network Batter changes nothing for phones (no LAN
 //     firewall, routing or forwarding) and says so when one is assigned;
@@ -265,13 +268,72 @@ func TestVPNProfiles(t *testing.T) {
 		mustExit(t, uidA, ipA, "profile A re-enabled")
 	})
 
+	t.Run("tunnel health: both profiles up after real handshakes", func(t *testing.T) {
+		// The watcher checks every 30 s; PersistentKeepalive keeps both
+		// handshaking.
+		api.waitTunnel(t, profileA, "up", 2*time.Minute, nil)
+		api.waitTunnel(t, profileB, "up", 2*time.Minute, nil)
+	})
+
+	var bTxAtStop int64
 	t.Run("kill switch: B's server gone blocks only B", func(t *testing.T) {
+		if p := api.profile(t, profileB); p.Status != nil && len(p.Status.Peers) == 1 {
+			bTxAtStop = p.Status.Peers[0].TxBytes
+		}
 		if out, err := compose(2*time.Minute, "stop", "wgserver-b"); err != nil {
 			t.Fatalf("stop wgserver-b: %v\n%s", err, out)
 		}
 		mustBeBlocked(t, uidB, "B's server stopped")
 		mustExit(t, uidA, ipA, "profile A")
 		mustExit(t, "root", batterIP, "not a checker")
+	})
+
+	t.Run("tunnel health: B's dead server is reported down once; A stays up", func(t *testing.T) {
+		// No handshake for 180 s, then attempts confirmed unanswered: 3-5
+		// minutes. The checker uid keeps trying to send meanwhile.
+		p := api.waitTunnel(t, profileB, "down", 7*time.Minute, func() { _, _ = exitIP(uidB) })
+		if p.Tunnel.Reason != "no_handshake" || p.Tunnel.LastHandshake == "" {
+			t.Fatalf("B tunnel %+v, want no_handshake with the last handshake", *p.Tunnel)
+		}
+		// The interface is still up: the old check would have said "Tunnel up".
+		if p.Status == nil || !p.Status.Up || len(p.Status.Peers) != 1 || p.Status.Peers[0].TxBytes <= bTxAtStop {
+			t.Fatalf("B status %+v: want interface up with tx_bytes above %d", p.Status, bTxAtStop)
+		}
+		if st := api.profile(t, profileA).tunnelState(); st != "up" {
+			t.Errorf("A tunnel %q while B is down, want up", st)
+		}
+		mustBeBlocked(t, uidB, "B reported down")
+		// One warning however many checks ran since.
+		time.Sleep(65 * time.Second)
+		if st := api.profile(t, profileB).tunnelState(); st != "down" {
+			t.Fatalf("B flapped to %q", st)
+		}
+		logs, _ := compose(time.Minute, "logs", "--no-color", "batter")
+		if n := countLog(logs, "vpn: tunnel down: no handshake; its phones have no internet", "B"); n != 1 {
+			t.Errorf("%d down warnings for B, want 1:\n%s", n, logs)
+		}
+		// Admins see why; the device list flags B's phones (none are assigned
+		// here: the phone network is off), and nothing leaks a key.
+		_, raw := api.do(t, "GET", "/api/v1/vpn/profiles", nil)
+		if strings.Contains(raw, clientKeyB) || strings.Contains(logs, clientKeyB) {
+			t.Fatal("a private key reached the API or the log")
+		}
+	})
+
+	t.Run("tunnel health: B is reported up again when its server is back", func(t *testing.T) {
+		if out, err := compose(2*time.Minute, "start", "wgserver-b"); err != nil {
+			t.Fatalf("start wgserver-b: %v\n%s", err, out)
+		}
+		if ip := containerIP(t, compose, "wgserver-b"); ip != ipB {
+			// Batter resolved B's endpoint when it applied the profile; a new
+			// address needs a re-apply, which isn't what this checks.
+			t.Skipf("wgserver-b came back on %s, not %s", ip, ipB)
+		}
+		api.waitTunnel(t, profileB, "up", 3*time.Minute, func() { _, _ = exitIP(uidB) })
+		logs, _ := compose(time.Minute, "logs", "--no-color", "batter")
+		if n := countLog(logs, "vpn: tunnel back up", "B"); n != 1 {
+			t.Errorf("%d recovery lines for B, want 1", n)
+		}
 	})
 
 	t.Run("deleting a profile unassigns its phones and removes its routing", func(t *testing.T) {
@@ -333,6 +395,17 @@ func TestVPNProfiles(t *testing.T) {
 	})
 }
 
+// countLog counts Batter's JSON log lines with this message for profile.
+func countLog(logs, msg, profile string) int {
+	n := 0
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, `"msg":"`+msg+`"`) && strings.Contains(line, `"profile":"`+profile+`"`) {
+			n++
+		}
+	}
+	return n
+}
+
 func clientConf(key, serverPub, subnet, server string) string {
 	return fmt.Sprintf(`[Interface]
 PrivateKey = %s
@@ -356,8 +429,53 @@ type profileInfo struct {
 		Peers []struct {
 			LatestHandshake string `json:"latest_handshake"`
 			RxBytes         int64  `json:"rx_bytes"`
+			TxBytes         int64  `json:"tx_bytes"`
 		} `json:"peers"`
 	} `json:"status"`
+	Tunnel *struct {
+		State         string `json:"state"`
+		Reason        string `json:"reason"`
+		LastHandshake string `json:"last_handshake"`
+	} `json:"tunnel"`
+}
+
+// profile fetches one profile.
+func (a *api) profile(t *testing.T, id string) profileInfo {
+	t.Helper()
+	code, body := a.do(t, "GET", "/api/v1/vpn/profiles/"+id, nil)
+	var p profileInfo
+	if code != http.StatusOK || json.Unmarshal([]byte(body), &p) != nil {
+		t.Fatalf("get profile: %d %s", code, body)
+	}
+	return p
+}
+
+// tunnelState returns the profile's tunnel state ("" if none).
+func (p profileInfo) tunnelState() string {
+	if p.Tunnel == nil {
+		return ""
+	}
+	return p.Tunnel.State
+}
+
+// waitTunnel polls until the profile's tunnel reaches want, running poke
+// (if any) between polls, and returns the profile.
+func (a *api) waitTunnel(t *testing.T, id, want string, within time.Duration, poke func()) profileInfo {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		p := a.profile(t, id)
+		if p.tunnelState() == want {
+			return p
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("profile %s tunnel %q after %v, want %q", p.Name, p.tunnelState(), within, want)
+		}
+		if poke != nil {
+			poke()
+		}
+		time.Sleep(5 * time.Second)
+	}
 }
 
 type api struct {

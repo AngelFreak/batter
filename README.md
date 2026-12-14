@@ -1,6 +1,6 @@
 # Batter
 
-Remote Android phone management platform. View, control, and manage multiple Android devices from a web browser using low-latency H.264 video streaming over WebSocket.
+Remote Android phone management platform. View, control, and manage multiple Android devices from a web browser using low-latency H.264 video over WebRTC with automatic WebSocket fallback.
 
 ![Dashboard](docs/screenshot-dashboard.png)
 
@@ -9,14 +9,14 @@ Remote Android phone management platform. View, control, and manage multiple And
 
 ## Features
 
-- **Live video streaming** - Real-time H.264 video from Android devices via scrcpy, decoded in-browser with WebCodecs API
+- **Live video streaming** - Android screen video via scrcpy with WebRTC for focused viewing and WebCodecs for dashboard previews and fallback
 - **Touch & keyboard control** - Full remote control with touch, scroll, and keyboard input forwarding
 - **Clipboard sync** - Copy text between your browser and the device in both directions
 - **File push & APK install** - Drag-and-drop files to the device's Download folder, or install APKs directly
 - **Multi-view** - Watch a grid of devices at once and take control of any one of them
 - **Multiplexer** - Broadcast the same touch/keyboard input to several devices simultaneously
 - **Device grid** - Dashboard with live thumbnail previews for all connected devices
-- **Adaptive quality** - Automatic thumbnail (360p/5fps) and full-quality (1024p/30fps) session tiers
+- **Video quality** - 5 fps dashboard previews and up to 30 fps in the viewer. [Mobile mode](docs/DEPLOY.md#remote-viewers-on-slow-links) defaults to 0.8 Mbps for remote connections
 - **Screenshot cache** - Cached last screenshot shown when devices are disconnected or sessions are idle
 - **Device registration** - Guided wizard to register, validate, and probe device properties
 - **Device groups** - Organize devices into groups with batch session start/stop, per-group access grants
@@ -26,24 +26,65 @@ Remote Android phone management platform. View, control, and manage multiple And
 - **Phone networking** - Wired (Ethernet) phones get their network from Batter, each phone's internet only through its own WireGuard VPN profile with a kill switch; USB for setup and control
 - **Fully offline** - No external CDN, fonts, or scripts. The app works entirely without internet after deployment
 
-## Deployment
+## Quick start
+
+Use a Linux host with Docker Compose, a recent browser and an Android phone
+with USB debugging enabled. Reserve TCP ports 80 and 443 for Caddy and UDP
+8189 for WebRTC. Keep access private while creating the first admin account.
 
 ```bash
 git clone https://github.com/AngelFreak/batter.git
 cd batter
-docker compose up -d
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps
 ```
 
-Then open `https://<host>` and create the admin account. No `.env` is needed:
-HTTPS is served by a built-in Caddy with its own local certificate authority
-(trust `https://<host>/ca.crt` once per computer to remove the browser
-warning), the login-token secret is generated on first start, the app accepts
-requests from whatever host you open it on, and database migrations run
-automatically.
+1. Wait for `postgres` and `batter` to become healthy. Check that `caddy` is running.
+2. Open `https://<server-ip>`, [trust the local certificate](docs/DEPLOY.md#6-https-certificate)
+   and create the first admin account immediately.
+3. Plug in one phone, authorize USB debugging and choose **Add Device → Scan for devices**.
+4. Open the phone card. Scroll on the phone and check the video and control indicators.
 
-**Full step-by-step guide** — phones, users, HTTPS, updates, backups and
-troubleshooting: [docs/DEPLOY.md](docs/DEPLOY.md). Optional settings are listed
-in [.env.example](.env.example).
+The standard install generates its login secret and runs database migrations
+automatically. See [deployment and updates](docs/DEPLOY.md) for phone networking,
+access grants, backups and troubleshooting. [Optional settings](.env.example)
+go in `.env` alongside `docker-compose.yml`.
+
+## NetBird and 4G
+
+NetBird connects the **viewer to the Batter server**. A phone's WireGuard
+profile separately controls its outbound internet access.
+
+- Allow the viewer to reach the server on **TCP 443** and **UDP 8189** via
+  NetBird. HTTPS carries the app, signaling, control, audio and fallback video.
+- Open `https://<server-netbird-ip>` for automatic IPv4 detection. If using a
+  DNS name with Docker, set `BATTER_RTC_IP` in `.env` to the server's NetBird
+  IPv4 address and run `docker compose up -d --build batter`.
+- Open one phone and select **Quality → Mobile**. The header should show
+  **WebRTC**. During motion, compare the target bitrate with received video,
+  round-trip time (RTT), packet loss, jitter and displayed FPS.
+- If the header shows **WebSocket**, you can keep working. Choose **Retry
+  WebRTC** after fixing connectivity. The current picture stays available
+  while the browser tests the new connection.
+
+| Quality | Video target | Long edge up to | Frame rate up to |
+|---|---:|---:|---:|
+| Mobile (browser default) | 0.8 Mbps | 768 px | 30 fps |
+| Low | 1.5 Mbps | 1024 px | 30 fps |
+| Medium | 4 Mbps | 1024 px | 30 fps |
+| High | 8 Mbps | 1024 px | 30 fps |
+
+The browser remembers your choice. With one WebRTC viewer and no other
+video subscribers, Batter automatically lowers the bitrate during sustained
+packet loss, down to **0.4 Mbps**. It gradually returns to your selected
+quality as the link recovers. The bundled phone server applies these changes
+in place, keeping video, audio and input connected. The header shows the
+target the phone accepted. A manual quality change still restarts the
+shared session for everyone watching that phone.
+
+See the [remote viewing guide](docs/DEPLOY.md#remote-viewers-on-slow-links)
+for diagnostics, port configuration and fallback behavior.
 
 ## Hardware
 
@@ -145,17 +186,17 @@ Tested: Samsung Galaxy A17 (SM-A175F), Android 16.
 ## Architecture
 
 ```
-Browser (Next.js)  <--HTTP/WS-->  Go Backend  <--ADB/scrcpy-->  Android Devices
-                                      |
-                                  PostgreSQL
+Browser ── HTTPS/WSS ── Caddy ── Next.js (UI)
+   │                       └──── Go API ── PostgreSQL
+   └── WebRTC (UDP) ──────────── Pion in Go ── ADB/scrcpy ── Android
 ```
 
 | Component | Technology |
 |-----------|-----------|
-| Backend | Go 1.24, Gin, gorilla/websocket, pgx/v5 |
-| Frontend | Next.js 14 (App Router), React 18, TypeScript, Tailwind CSS |
+| Backend | Go 1.26+, Gin, Pion WebRTC v4, gorilla/websocket, pgx/v5 |
+| Frontend | Next.js 16 (App Router), React 18, TypeScript, Tailwind CSS |
 | Database | PostgreSQL 16 |
-| Streaming | scrcpy-server (H.264), WebCodecs VideoDecoder |
+| Streaming | [Batter build of scrcpy-server 5.0.1](scripts/scrcpy/live-rate.patch), H.264 over WebRTC or WebSocket, Opus audio over WebSocket |
 | Auth | JWT (access + refresh tokens), bcrypt |
 
 ## Project Structure
@@ -164,7 +205,7 @@ Browser (Next.js)  <--HTTP/WS-->  Go Backend  <--ADB/scrcpy-->  Android Devices
 cmd/batter/              # Application entrypoint
 internal/
   api/
-    handlers/            # HTTP + WebSocket handlers (devices, groups, users, teams)
+    handlers/            # HTTP, WebRTC and WebSocket handlers (devices, groups, users, teams)
     middleware/           # Auth, CORS, RBAC, audit logging middleware
     router.go            # Route definitions
   auth/                  # JWT + password hashing
@@ -186,14 +227,20 @@ scripts/                 # Utility scripts
 
 ## Environment Variables
 
+The following table includes backend defaults. Compose sets its own database
+URL, data directory and proxy defaults. See [the Compose settings](docs/DEPLOY.md#9-optional-settings)
+for the variables passed through by the supplied stack.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `BATTER_RTC_IP` | automatic | IPv4 address advertised for WebRTC. Use the server address reachable from the browser. |
+| `BATTER_RTC_PORT` | `8189` | Shared UDP port for WebRTC peers |
 | `PORT` | `8080` | Backend HTTP port |
 | `DATABASE_URL` | `postgres://batter:batter@localhost:5432/batter` | PostgreSQL connection string |
 | `JWT_SECRET` | *(generated)* | Secret for signing JWT tokens; if unset, generated once and stored in `DATA_DIR/jwt-secret` |
 | `JWT_EXPIRY_SECS` | `3600` | Access token expiry in seconds |
 | `SCRCPY_SERVER_PATH` | `/usr/local/share/scrcpy/scrcpy-server` | Path to scrcpy-server binary |
-| `SCRCPY_VERSION` | `5.0.1` | scrcpy-server version; must be 4.0 or later (the 4.0 stream framing) |
+| `SCRCPY_VERSION` | `5.0.1` | Must match the scrcpy-server binary |
 | `DATA_DIR` | `./data` | Directory for screenshot cache and runtime data |
 | `ALLOWED_ORIGINS` | *(same origin)* | Comma-separated browser origins; empty allows only the host the app is opened on |
 | `TRUSTED_PROXIES` | *(none)* | Proxy IPs/CIDRs whose `X-Forwarded-For` is believed |
@@ -204,7 +251,7 @@ scripts/                 # Utility scripts
 
 ## API Reference
 
-All endpoints are prefixed with `/api/v1` and require JWT authentication (except auth routes).
+HTTP routes below use the `/api/v1` prefix. Protected routes require a JWT. WebSocket paths are absolute and authenticate with the access token in the `token` query parameter.
 
 <details>
 <summary>Auth</summary>
@@ -229,8 +276,8 @@ All endpoints are prefixed with `/api/v1` and require JWT authentication (except
 | DELETE | `/devices/:serial` | Delete device |
 | POST | `/devices/:serial/session/start` | Start scrcpy session |
 | POST | `/devices/:serial/session/stop` | Stop session |
-| POST | `/devices/:serial/session/upgrade` | Switch to full quality |
-| POST | `/devices/:serial/session/downgrade` | Switch to thumbnail quality |
+| POST | `/devices/:serial/session/upgrade` | Open or join a focused session with `{"quality":"mobile"}`. Add `"change":true` when switching levels. The API defaults to medium if omitted. |
+| POST | `/devices/:serial/session/downgrade` | Leave the focused session. The last viewer leaving restores thumbnails. |
 | GET | `/devices/:serial/screenshot` | Get device screenshot (live or cached) |
 
 </details>
@@ -296,40 +343,59 @@ All endpoints are prefixed with `/api/v1` and require JWT authentication (except
 
 | Endpoint | Description |
 |----------|-------------|
-| `/ws/device/:serial/video` | H.264 video stream (binary frames) |
+| `/ws/device/:serial/video` | H.264 binary stream. With `flow=1`, acknowledge each message with text `a`. |
+| `/ws/device/:serial/video?rtc=1` | WebRTC signaling over the same authenticated route. Keep the socket open for the life of the peer. |
+| `/ws/device/:serial/audio` | Audio status, Opus config and media. Use `muted=1` to start muted, then send `mute` or `unmute`. |
 | `/ws/device/:serial/control` | Touch/keyboard input (JSON messages) |
 
 </details>
 
 ## Development
 
-For local development without Docker (requires Go 1.24+, Node.js 20+, ADB):
+For local development use Go 1.26+, Node.js 20.9+ and ADB. Stop the
+containerized app before running ADB on the host. The commands below assume
+the default database credentials and free local ports 3000, 5432, 8080 and
+8189/UDP.
+
+Docker builds the phone server automatically. To build it locally, use
+Linux x86_64 with JDK 21, curl, unzip and patch. The [build script](scripts/scrcpy/build.sh)
+downloads and verifies pinned scrcpy sources and Android SDK archives. It
+writes `bin/scrcpy-server` and leaves your system scrcpy installation alone.
 
 ```bash
-# Start only the database
-make db-up
-
-# Configure environment
-cp .env.example .env
-# Edit .env and set JWT_SECRET
-
-# Start the Go backend
-make dev
-
-# In another terminal, start the Next.js frontend
-cd web && npm install && npm run dev
+# From the repository root, publish the development database on loopback.
+docker compose -p batter-dev -f docker-compose.yml -f docker-compose.dev.yml up -d --wait postgres
+make scrcpy-server
+SCRCPY_SERVER_PATH="$PWD/bin/scrcpy-server" HOST=127.0.0.1 make dev
 ```
 
-Open **http://localhost:3000**.
+For fixed bitrate development, [stock scrcpy-server 5.0.1](scripts/install-scrcpy.sh)
+also works. Skip `make scrcpy-server` and omit `SCRCPY_SERVER_PATH` when
+using the default system path. Use the modified server only with Batter.
+
+In another terminal, run `cd web && npm ci && npm run dev` and open
+`http://localhost:3000`. The backend reads exported environment variables.
+If you changed the Postgres credentials, export a matching `DATABASE_URL`
+before starting Go. The production Compose file alone keeps Postgres private.
 
 ```bash
-# Other useful commands
-make test      # Run tests
-make build     # Build Go binary
-make lint      # Run linter
-make db-reset  # Reset database (deletes all data)
+# Checks from the repository root
+make test
+go test -race ./internal/device ./internal/api/handlers
+(cd web && npm run lint && npm test && npm run build)
+docker compose config --quiet
+
+# Stop the development database and keep its volume
+docker compose -p batter-dev -f docker-compose.yml -f docker-compose.dev.yml down
 ```
+
+See the [test map](docs/guides/TEST-MAP.md) for fake-phone coverage and
+checks that need hardware.
 
 ## License
 
 Proprietary - XpertaDK
+
+The bundled Android server is based on [scrcpy](https://github.com/Genymobile/scrcpy/tree/v5.0.1)
+under Apache-2.0. The built server includes the upstream license and a notice
+describing Batter’s modifications.

@@ -28,16 +28,26 @@ var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 type fakeSystem struct {
 	mu    sync.Mutex
 	log   []string
+	when  []time.Time // when each log entry ran
 	stdin map[string]string
-	fail  string // commands containing this fail
-	dump  string // `wg show <iface> dump` output
+	fail  string   // commands containing this fail
+	hang  []string // commands containing any of these block until their context ends
+	dump  string   // `wg show <iface> dump` output
 }
 
-func (f *fakeSystem) run(_ context.Context, stdin, name string, args ...string) ([]byte, error) {
+func (f *fakeSystem) run(ctx context.Context, stdin, name string, args ...string) ([]byte, error) {
+	cmd := name + " " + strings.Join(args, " ")
+	f.mu.Lock()
+	hang := slices.ContainsFunc(f.hang, func(h string) bool { return strings.Contains(cmd, h) })
+	f.mu.Unlock()
+	if hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	cmd := name + " " + strings.Join(args, " ")
 	f.log = append(f.log, cmd)
+	f.when = append(f.when, time.Now())
 	if stdin != "" {
 		if f.stdin == nil {
 			f.stdin = map[string]string{}
@@ -67,6 +77,14 @@ func (f *fakeSystem) index(t *testing.T, prefix string) int {
 	return i
 }
 
+// hangOn makes commands containing any of these block until their context
+// ends; none clears it.
+func (f *fakeSystem) hangOn(cmds ...string) {
+	f.mu.Lock()
+	f.hang = cmds
+	f.mu.Unlock()
+}
+
 func (f *fakeSystem) has(prefix string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -76,6 +94,7 @@ func (f *fakeSystem) has(prefix string) bool {
 func (f *fakeSystem) reset() {
 	f.mu.Lock()
 	f.log = nil
+	f.when = nil
 	f.mu.Unlock()
 }
 

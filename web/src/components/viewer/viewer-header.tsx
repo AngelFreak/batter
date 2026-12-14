@@ -3,8 +3,8 @@
 import type { ReactNode } from 'react';
 import Link from 'next/link';
 import { ArrowLeft, ArrowRight } from 'lucide-react';
-import { StatusChip } from '@/components/ui';
-import { streamStatus } from '@/lib/device-status';
+import { Button, StatusChip } from '@/components/ui';
+import { streamStatus, type StatusView } from '@/lib/device-status';
 import { videoView, type ViewerLive } from './viewer-status';
 
 interface ViewerHeaderProps {
@@ -12,12 +12,14 @@ interface ViewerHeaderProps {
   serial: string;
   /** Present only while the viewer is mounted. */
   live?: ViewerLive;
+  /** The phone's internet status (vpnStatus); shown with or without a session. */
+  internet?: StatusView | null;
   /** Quality, Stop session. */
   children?: ReactNode;
 }
 
 /** The viewer's title row: where you are, how the stream is doing, and the session actions. */
-export function ViewerHeader({ name, serial, live, children }: ViewerHeaderProps) {
+export function ViewerHeader({ name, serial, live, internet, children }: ViewerHeaderProps) {
   const denied = live?.control === 'denied';
   return (
     <header className="shrink-0 border-b border-vx-hairline bg-vx-surface px-4 py-3">
@@ -35,6 +37,13 @@ export function ViewerHeader({ name, serial, live, children }: ViewerHeaderProps
         </div>
         {children && <div className="flex flex-wrap items-center gap-2">{children}</div>}
       </div>
+
+      {internet && (
+        <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1">
+          <StatusChip status={internet} withHint={false} />
+          <p className="text-[13px] text-vx-fg-muted">{internet.hint}</p>
+        </div>
+      )}
 
       {live && (
         <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
@@ -58,10 +67,13 @@ export function ViewerHeader({ name, serial, live, children }: ViewerHeaderProps
               Phone
             </span>
           )}
-          <p className="font-mono text-[11px] uppercase tracking-wide text-vx-fg-label">
-            Details: video {live.video} · control {live.control}
-            {live.fps > 0 ? ` · ${live.fps} fps` : ''}
-          </p>
+          {live.video === 'streaming' && (
+            <p className="font-mono text-[11px] uppercase tracking-wide text-vx-fg-label">
+              {live.transport}
+              {live.fps > 0 ? ` · ${live.fps} fps` : ''}
+            </p>
+          )}
+          {live.retryRTC && <Button size="sm" onClick={live.retryRTC}>Retry WebRTC</Button>}
         </div>
       )}
     </header>

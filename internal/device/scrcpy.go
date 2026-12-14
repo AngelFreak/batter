@@ -20,13 +20,14 @@ import (
 const (
 	DeviceMsgTypeClipboard    = 0
 	DeviceMsgTypeACKClipboard = 1
+	DeviceMsgVideoBitRate     = 128 // Batter extension, see scripts/scrcpy/live-rate.patch
 )
 
 // SessionOptions configures a scrcpy session.
 type SessionOptions struct {
 	MaxSize int `json:"max_size"` // 0 = device default
 	MaxFPS  int `json:"max_fps"`  // 0 = no limit
-	// VideoBitRate in bits/s; 0 = scrcpy's default (8 Mbps).
+	// VideoBitRate in bits/s; 0 uses the thumbnail limit or scrcpy default for full.
 	VideoBitRate int `json:"video_bit_rate"`
 	// DisableAudio forces a video-only session. Audio is otherwise captured
 	// for full-tier sessions only: capturing the "output" source silences
@@ -58,6 +59,13 @@ type Session struct {
 	Serial     string
 	SCID       uint32
 	DeviceName string
+	// The server advertises its extensions before we send any nonstandard
+	// commands. The controller reports the accepted target on the same socket.
+	liveEncoder   atomic.Bool
+	rateMu        sync.Mutex
+	videoBitRate  int
+	requestedRate int
+	rateChanged   chan struct{}
 
 	// Current video size (width<<32 | height), from the latest session
 	// packet. It changes when the device rotates, and the server ignores
@@ -118,6 +126,8 @@ func newSession(adb *ADB, serial, scrcpyServerPath, scrcpyVersion string, opts S
 
 	s := &Session{
 		Serial:           serial,
+		videoBitRate:     opts.VideoBitRate,
+		rateChanged:      make(chan struct{}),
 		SCID:             scid,
 		videoSubscribers: make(map[string]*videoSub),
 		audioSubscribers: make(map[string]chan []byte),
@@ -127,6 +137,13 @@ func newSession(adb *ADB, serial, scrcpyServerPath, scrcpyVersion string, opts S
 		cancel:           cancel,
 		done:             make(chan struct{}),
 		logger:           logger,
+	}
+
+	if s.videoBitRate == 0 {
+		s.videoBitRate = highBitRate
+		if tierFor(opts) == TierThumbnail {
+			s.videoBitRate = thumbnailBitRate
+		}
 	}
 
 	// Step 0: Wake screen before starting (scrcpy captures a black surface if screen is off)
@@ -242,7 +259,7 @@ func newSession(adb *ADB, serial, scrcpyServerPath, scrcpyVersion string, opts S
 	s.controlConn = controlConn
 	listener.Close()
 
-	// Step 9: Start control read loop (reads clipboard messages from device)
+	// Step 9: Receive clipboard messages and encoder acknowledgments.
 	go s.controlReadLoop(ctx)
 
 	if s.audioConn != nil {
@@ -287,6 +304,10 @@ func buildServerArgs(scid uint32, version string, opts SessionOptions) []string 
 		maxFPS = 30
 	}
 	args = append(args, fmt.Sprintf("max_fps=%d", maxFPS))
+	if opts.VideoBitRate == 0 && tierFor(opts) == TierThumbnail {
+		// /session/start can specify thumbnail dimensions directly.
+		opts.VideoBitRate = thumbnailBitRate
+	}
 	if opts.VideoBitRate > 0 {
 		args = append(args, fmt.Sprintf("video_bit_rate=%d", opts.VideoBitRate))
 	}
@@ -340,9 +361,10 @@ func (s *Session) videoReadLoop(ctx context.Context, adb *ADB, serial string, ab
 			return
 		}
 
-		// Read NALU data
-		naluData := make([]byte, size)
-		if _, err := io.ReadFull(s.videoConn, naluData); err != nil {
+		// Read directly into the immutable packet shared by all viewers.
+		msg := make([]byte, 12+size)
+		copy(msg, headerBuf)
+		if _, err := io.ReadFull(s.videoConn, msg[12:]); err != nil {
 			if ctx.Err() != nil {
 				return
 			}
@@ -352,17 +374,9 @@ func (s *Session) videoReadLoop(ctx context.Context, adb *ADB, serial string, ab
 
 		if ptsAndFlags&PacketFlagConfig != 0 {
 			s.configMu.Lock()
-			// Store header + NALU as config packet
-			s.configPacket = make([]byte, 12+len(naluData))
-			copy(s.configPacket, headerBuf)
-			copy(s.configPacket[12:], naluData)
+			s.configPacket = msg
 			s.configMu.Unlock()
 		}
-
-		// Build message: header + NALU
-		msg := make([]byte, 12+len(naluData))
-		copy(msg, headerBuf)
-		copy(msg[12:], naluData)
 
 		s.broadcast(msg)
 	}
@@ -435,9 +449,6 @@ func (s *Session) ReleaseControl(id string) {
 	}
 }
 
-// WriteControl sends a binary control message to the device. It is safe to
-// call from multiple goroutines: writes are serialized so scrcpy's binary
-// control protocol is never interleaved.
 // RequestKeyframe makes the device send a new config packet and keyframe.
 // scrcpy only sends frames when the screen changes, so a viewer joining an
 // existing session would otherwise see nothing until something moves.
@@ -478,6 +489,83 @@ func (s *Session) sendKeyframeLocked() error {
 	return nil
 }
 
+// RequestRecoveryFrame responds to loss during playback. Ask the running
+// codec for an IDR. New viewers still use RequestKeyframe for static screens.
+func (s *Session) RequestRecoveryFrame() error {
+	if !s.liveEncoder.Load() {
+		return s.RequestKeyframe()
+	}
+	s.keyframeMu.Lock()
+	defer s.keyframeMu.Unlock()
+	if s.keyframeTimer != nil || time.Since(s.lastKeyframe) < 500*time.Millisecond {
+		return nil
+	}
+	if err := s.WriteControl([]byte{ControlTypeRequestSync}); err != nil {
+		return err
+	}
+	s.lastKeyframe = time.Now()
+	return nil
+}
+
+// VideoRate returns the encoder target and a notification that closes on
+// change. Taking both under one lock prevents missed changes during signaling.
+func (s *Session) VideoRate() (int, <-chan struct{}) {
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+	return s.videoBitRate, s.rateChanged
+}
+
+// requestVideoRate runs under the manager's per-device lock. If the
+// phone drops an acknowledgment, later feedback can retry the same step.
+func (s *Session) requestVideoRate(ceiling Quality, down bool) error {
+	// Stock scrcpy treats unknown control messages as fatal.
+	if !s.liveEncoder.Load() {
+		return nil
+	}
+	s.rateMu.Lock()
+	target := nextRate(s.videoBitRate, ceiling, down)
+	if target == s.videoBitRate {
+		s.rateMu.Unlock()
+		return nil
+	}
+	s.requestedRate = target
+	s.rateMu.Unlock()
+	s.logger.Debug("requesting live video target", "target_bps", target, "ceiling", ceiling)
+	if err := s.WriteControl(EncodeVideoBitRate(target)); err != nil {
+		s.rateMu.Lock()
+		s.requestedRate = 0
+		s.rateMu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (s *Session) reportVideoRate(rate int32) {
+	if rate == 0 {
+		s.liveEncoder.Store(true)
+		s.logger.Info("live video rate control available")
+		return
+	}
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+	if rate == -1 {
+		s.logger.Warn("video rate update rejected, retaining current target", "requested_bps", s.requestedRate)
+		s.requestedRate = 0
+		return
+	}
+	// Only the matching response can change the target shown to viewers.
+	if s.requestedRate != int(rate) {
+		return
+	}
+	s.requestedRate = 0
+	s.videoBitRate = int(rate)
+	close(s.rateChanged)
+	s.rateChanged = make(chan struct{})
+	s.logger.Info("live video target updated", "target_bps", rate)
+}
+
+// WriteControl serializes commands so gestures, clipboard and encoder
+// updates cannot interleave on the binary control stream.
 func (s *Session) WriteControl(data []byte) error {
 	if s.controlConn == nil {
 		return fmt.Errorf("control connection not established")
@@ -487,6 +575,9 @@ func (s *Session) WriteControl(data []byte) error {
 	_, err := s.controlConn.Write(data)
 	return err
 }
+
+// Done closes when the video read loop exits.
+func (s *Session) Done() <-chan struct{} { return s.done }
 
 // IsAlive returns true if the video read loop is still running.
 func (s *Session) IsAlive() bool {
@@ -535,7 +626,7 @@ func (s *Session) Close() {
 }
 
 // controlReadLoop reads device messages from the control connection.
-// Currently handles clipboard (type 0) and ACK (type 1) messages.
+// Handles clipboard messages and the optional Batter encoder extension.
 func (s *Session) controlReadLoop(ctx context.Context) {
 	reader := bufio.NewReader(s.controlConn)
 
@@ -557,6 +648,13 @@ func (s *Session) controlReadLoop(ctx context.Context) {
 		}
 
 		switch msgType {
+		case DeviceMsgVideoBitRate:
+			var rate int32
+			if err := binary.Read(reader, binary.BigEndian, &rate); err != nil {
+				return
+			}
+			s.reportVideoRate(rate)
+
 		case DeviceMsgTypeClipboard:
 			// Format: textLen(4) + text(N)
 			lenBuf := make([]byte, 4)

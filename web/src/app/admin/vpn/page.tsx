@@ -9,7 +9,8 @@ import {
   type VPNProfile,
 } from '@/lib/api';
 import { errorMessage } from '@/lib/api-error';
-import { Banner, Button, ConfirmDialog, Dialog, EmptyState, Field, FormError, PageHeader, StatusGlyph, cx, useToast } from '@/components/ui';
+import { ago, peerLabel, staleSince, tunnelBanner, tunnelView } from '@/lib/vpn-tunnel';
+import { Banner, Button, ConfirmDialog, Dialog, EmptyState, Field, FormError, PageHeader, StatusChip, cx, useToast } from '@/components/ui';
 import { PageBody } from '@/components/admin/page-body';
 
 function formatBytes(n: number): string {
@@ -20,11 +21,7 @@ function formatBytes(n: number): string {
 }
 
 function formatHandshake(iso?: string): string {
-  if (!iso) return 'never';
-  const secs = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
-  if (secs < 60) return `${secs}s ago`;
-  if (secs < 3600) return `${Math.round(secs / 60)}m ago`;
-  return new Date(iso).toLocaleString();
+  return iso ? ago(iso, Date.now()) : 'never';
 }
 
 function phones(n: number): string {
@@ -288,11 +285,8 @@ export default function AdminVPNPage() {
 
         {profiles?.map((p) => {
           const exit = exits[p.id];
-          const tunnel = !p.enabled
-            ? { label: 'Off', icon: 'ring' as const, cls: 'text-vx-fg-label' }
-            : p.status?.up
-              ? { label: 'Tunnel up', icon: 'dot' as const, cls: 'text-vx-accent' }
-              : { label: 'Tunnel down', icon: 'triangle' as const, cls: 'text-vx-warn' };
+          const tunnel = tunnelView(p, Date.now());
+          const banner = tunnelBanner(p, Date.now());
           return (
             <section
               key={p.id}
@@ -305,10 +299,7 @@ export default function AdminVPNPage() {
                     {p.name}
                   </h2>
                   <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] uppercase tracking-wide">
-                    <span className={cx('inline-flex items-center gap-1.5', tunnel.cls)}>
-                      <StatusGlyph icon={tunnel.icon} className={tunnel.icon === 'dot' ? 'vx-pulse' : undefined} />
-                      {tunnel.label}
-                    </span>
+                    <StatusChip status={tunnel} />
                     <span className="text-vx-fg-label">{phones(p.devices)}</span>
                     {!p.enabled && <span className="text-vx-fg-label normal-case">Its phones have no internet</span>}
                   </div>
@@ -320,6 +311,12 @@ export default function AdminVPNPage() {
                   onChange={() => toggleEnabled(p)}
                 />
               </div>
+
+              {banner && (
+                <div className="border-b border-vx-hairline px-4 py-3">
+                  <Banner tone="warn">{banner}</Banner>
+                </div>
+              )}
 
               {p.apply_error && (
                 <div className="border-b border-vx-hairline px-4 py-3">
@@ -342,12 +339,19 @@ export default function AdminVPNPage() {
                 </Fact>
                 {p.config.peers.flatMap((peer) => {
                   const live = p.status?.peers.find((s) => s.public_key === peer.public_key);
+                  const health = p.tunnel?.peers.find((s) => s.public_key === peer.public_key);
+                  const word = p.enabled ? peerLabel(health, live?.latest_handshake, staleSince(p) !== null) : null;
                   return [
                     <Fact key={`${peer.public_key}-ep`} label="Endpoint">
                       <span className="font-mono text-[13px]">{live?.endpoint || peer.endpoint}</span>
                     </Fact>,
                     <Fact key={`${peer.public_key}-hs`} label="Latest handshake">
-                      {p.enabled ? formatHandshake(live?.latest_handshake) : '-'}
+                      {p.enabled ? formatHandshake(live ? live.latest_handshake : health?.last_handshake) : '-'}
+                      {word && (
+                        <span className={cx('ml-2 font-mono text-[11px] uppercase tracking-wide', word.warn ? 'text-vx-warn' : 'text-vx-fg-label')}>
+                          {word.text}
+                        </span>
+                      )}
                     </Fact>,
                     <Fact key={`${peer.public_key}-tr`} label="Received / sent">
                       <span className="font-mono text-[13px]">

@@ -41,7 +41,7 @@ afterEach(() => mock.timers.reset());
 test('connects to the audio endpoint and reports available audio', () => {
   const { player, states } = setup();
   player.connect('A');
-  assert.match(last().url, /\/ws\/device\/A\/audio\?token=tok$/);
+  assert.match(last().url, /\/ws\/device\/A\/audio\?token=tok&muted=1$/);
   last().open();
   last().message(status({ available: true, codec: 'opus' }));
   assert.equal(states.at(-1), 'available');
@@ -167,4 +167,15 @@ test('jitter scheduler buffers ahead, rebuffers after underrun, drops when too f
   assert.ok(dropped > 0, 'never dropped');
   const t = s.next(11, 0.02);
   assert.ok(t === null || t <= 11.25 + 0.02);
+});
+
+test('mute state reaches the server even when unmuted before open', async () => {
+  const { player } = setup();
+  player.connect('A');
+  await player.setMuted(false);
+  last().open();
+  await player.setMuted(true);
+  await player.setMuted(false);
+  assert.deepEqual(last().sent, ['unmute', 'mute', 'unmute']);
+  player.disconnect();
 });

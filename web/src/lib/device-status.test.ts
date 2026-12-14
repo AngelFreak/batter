@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { deviceStatus, streamStatus } from './device-status';
+import { deviceStatus, streamStatus, vpnStatus } from './device-status';
 
 test('every device status the API sends gets a label, icon and tone', () => {
   const cases: [Parameters<typeof deviceStatus>[0], string, string][] = [
@@ -46,4 +46,31 @@ test('an unknown stream code is Unknown, keeping the code for Details', () => {
   const s = streamStatus('weird');
   assert.equal(s.label, 'Unknown');
   assert.equal(s.code, 'weird');
+});
+
+test('a phone on a down VPN tunnel says it has no internet, naming the profile', () => {
+  const s = vpnStatus({ vpn_down: true, vpn_profile_name: 'PL1' });
+  assert.ok(s);
+  assert.equal(s.label, 'No internet: VPN down');
+  assert.equal(s.tone, 'warn');
+  assert.equal(s.icon, 'triangle');
+  assert.equal(s.code, 'vpn_down');
+  assert.match(s.hint, /PL1/);
+});
+
+test('no VPN status when the tunnel is fine or the phone has no profile', () => {
+  assert.equal(vpnStatus({ vpn_down: false, vpn_profile_name: 'PL1' }), null);
+  assert.equal(vpnStatus({ vpn_profile_name: 'PL1' }), null);
+  assert.equal(vpnStatus({}), null);
+});
+
+test('no internet is independent of the device status: streaming and offline phones both show it', () => {
+  for (const d of [
+    { status: 'connected' as const, has_session: true, vpn_down: true, vpn_profile_name: 'PL1' },
+    { status: 'disconnected' as const, has_session: false, vpn_down: true, vpn_profile_name: 'PL1' },
+  ]) {
+    assert.equal(vpnStatus(d)?.code, 'vpn_down', d.status);
+    assert.notEqual(deviceStatus(d).code, 'vpn_down', d.status);
+  }
+  assert.equal(deviceStatus({ status: 'connected', has_session: true }).label, 'Streaming');
 });

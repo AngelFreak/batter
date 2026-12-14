@@ -37,6 +37,8 @@ export interface ViewerLive {
   video: string;
   control: string;
   fps: number;
+  transport?: string;
+  retryRTC?: () => void;
   /** The phone screen has keyboard focus and control is connected: keys go to the phone. */
   keysToPhone: boolean;
 }

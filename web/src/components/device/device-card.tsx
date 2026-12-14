@@ -8,7 +8,7 @@ import { DeviceInfo, fetchScreenshot } from '@/lib/api';
 import { ProtectedChip } from '@/components/device/protected-screen';
 import { protectedScreen } from '@/lib/protected-screen';
 import { networkLabel, networkState } from '@/lib/device-network';
-import { deviceStatus, streamStatus } from '@/lib/device-status';
+import { deviceStatus, streamStatus, vpnStatus } from '@/lib/device-status';
 import { displayName } from '@/lib/dashboard-filter';
 import { Button, Menu, StatusChip, StatusGlyph, cx } from '@/components/ui';
 
@@ -25,8 +25,36 @@ export function DeviceCard({ device, onEdit, onDelete, onReconnect }: DeviceCard
   const [streamCode, setStreamCode] = useState<string>('idle');
   const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null);
 
-  // Always fetch cached screenshot — used as fallback behind live canvas too
+  // Only spend bandwidth on visible tiles and the next row. Leave
+  // the last paint in place while a tile is offscreen.
+  const tileRef = useRef<HTMLElement>(null);
+  const [visible, setVisible] = useState(false);
+  const [seen, setSeen] = useState(false);
   useEffect(() => {
+    const tile = tileRef.current;
+    if (!tile) return;
+    let nearby = !('IntersectionObserver' in window);
+    const update = () => {
+      const active = nearby && !document.hidden;
+      setVisible(active);
+      if (active) setSeen(true);
+    };
+    const observer = nearby ? null : new IntersectionObserver(([entry]) => {
+      nearby = entry.isIntersecting;
+      update();
+    }, { rootMargin: '240px 0px' });
+    observer?.observe(tile);
+    document.addEventListener('visibilitychange', update);
+    update();
+    return () => {
+      observer?.disconnect();
+      document.removeEventListener('visibilitychange', update);
+    };
+  }, []);
+
+  // The cached screenshot stays available as a fallback.
+  useEffect(() => {
+    if (!seen) return;
     let cancelled = false;
     fetchScreenshot(device.serial).then((blob) => {
       if (cancelled) return;
@@ -45,10 +73,10 @@ export function DeviceCard({ device, onEdit, onDelete, onReconnect }: DeviceCard
         return null;
       });
     };
-  }, [device.serial]);
+  }, [device.serial, seen]);
 
   useEffect(() => {
-    if (!device.has_session || !canvasRef.current) return;
+    if (!visible || !device.has_session || !canvasRef.current) return;
 
     const player = new DeviceThumbnailPlayer(canvasRef.current);
     playerRef.current = player;
@@ -60,9 +88,10 @@ export function DeviceCard({ device, onEdit, onDelete, onReconnect }: DeviceCard
       player.disconnect();
       playerRef.current = null;
     };
-  }, [device.serial, device.has_session]);
+  }, [device.serial, device.has_session, visible]);
 
   const status = deviceStatus(device);
+  const internet = vpnStatus(device);
   const isDisconnected = device.status !== 'connected';
   const name = displayName(device);
   const href = `/devices/${encodeURIComponent(device.serial)}`;
@@ -85,7 +114,7 @@ export function DeviceCard({ device, onEdit, onDelete, onReconnect }: DeviceCard
   const protectedNote = protectedScreen(device);
 
   return (
-    <article className="relative flex min-w-0 flex-col border-b border-r border-vx-hairline bg-vx-surface transition-colors hover:bg-vx-elevated">
+    <article ref={tileRef} className="relative flex min-w-0 flex-col border-b border-r border-vx-hairline bg-vx-surface transition-colors hover:bg-vx-elevated">
       {/* Thumbnail area */}
       <div className="relative aspect-[9/15.5] overflow-hidden bg-vx-recessed">
         {/* Cached screenshot, the base layer when there is one */}
@@ -164,6 +193,7 @@ export function DeviceCard({ device, onEdit, onDelete, onReconnect }: DeviceCard
         </div>
 
         <StatusChip status={status} withHint={false} />
+        {internet && <StatusChip status={internet} />}
 
         {(showNetwork || device.vpn_profile_name) && (
           <div className="flex min-w-0 flex-col gap-0.5 text-[13px] leading-snug text-vx-fg-muted">

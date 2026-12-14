@@ -1,3 +1,4 @@
+import type { VideoQuality } from './video-quality';
 import { getToken, getRefreshToken, setAuth, clearAuth } from './auth';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || '';
@@ -113,7 +114,7 @@ export interface DeviceInfo {
   height?: number;
   session_tier?: 'thumbnail' | 'full';
   // Bitrate level of the full-quality session, shared by all its viewers.
-  session_quality?: 'low' | 'medium' | 'high';
+  session_quality?: VideoQuality;
   // The app showing a protected (FLAG_SECURE) window, which the capture
   // shows black. Only while a session runs.
   protected_app?: string;
@@ -121,6 +122,9 @@ export interface DeviceInfo {
   // Set when the phone has internet: only through this VPN profile.
   vpn_profile_id?: string;
   vpn_profile_name?: string;
+  // Its profile's tunnel is down: the phone has no internet (it never goes
+  // out directly) until the tunnel is back.
+  vpn_down?: boolean;
   // How adb reaches it: USB, or the phone network (ethernet adapter).
   connection?: 'usb' | 'lan';
   lan_address?: string;
@@ -179,10 +183,10 @@ export async function getDevice(serial: string): Promise<DeviceInfo> {
   return res.json();
 }
 
-export async function startSession(serial: string, maxSize?: number, maxFps?: number) {
+export async function startSession(serial: string, maxSize?: number, maxFps?: number, quality?: VideoQuality) {
   const res = await fetchWithAuth(`/api/v1/devices/${encodeURIComponent(serial)}/session/start`, {
     method: 'POST',
-    body: JSON.stringify({ max_size: maxSize, max_fps: maxFps }),
+    body: JSON.stringify({ max_size: maxSize, max_fps: maxFps, quality }),
   });
   if (!res.ok) {
     const err = await res.json();
@@ -204,8 +208,8 @@ export async function stopSession(serial: string) {
 // change marks a viewer already watching that only switches level.
 export async function upgradeSession(
   serial: string,
-  opts: { quality?: 'low' | 'medium' | 'high'; change?: boolean } = {},
-): Promise<{ session_tier: string; quality?: 'low' | 'medium' | 'high' }> {
+  opts: { quality?: VideoQuality; change?: boolean } = {},
+): Promise<{ session_tier: string; quality?: VideoQuality }> {
   const res = await fetchWithAuth(`/api/v1/devices/${encodeURIComponent(serial)}/session/upgrade`, {
     method: 'POST',
     body: JSON.stringify(opts),
@@ -720,7 +724,26 @@ export interface VPNProfile {
       tx_bytes: number;
     }[];
   };
+  // Whether the tunnel carries traffic (enabled profiles). status.up only
+  // says the interface exists.
+  tunnel?: TunnelHealth;
   apply_error?: string;
+}
+
+export type TunnelState = 'unknown' | 'up' | 'connecting' | 'idle' | 'degraded' | 'down';
+
+export interface TunnelHealth {
+  state: TunnelState;
+  reason?: 'no_handshake' | 'not_running' | 'apply_failed';
+  // Newest handshake among the peers; absent = never since it was applied.
+  last_handshake?: string;
+  // When the current outage (down or degraded) began.
+  down_since?: string;
+  // Last successful check.
+  checked_at?: string;
+  // Checks have stopped succeeding (decided by the server's clock).
+  stale?: boolean;
+  peers: { public_key: string; state: TunnelState; last_handshake?: string }[];
 }
 
 export interface VPNProfileName {

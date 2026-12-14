@@ -20,12 +20,18 @@ type DeviceHandler struct {
 	deviceManager   *device.Manager
 	screenshotCache *device.ScreenshotCache
 	db              *pgxpool.Pool
-	lan             PhoneLAN // nil without a phone network
+	lan             PhoneLAN  // nil without a phone network
+	vpnHealth       VPNHealth // nil without VPN profiles
 	logger          *slog.Logger
 }
 
-// NewDeviceHandler creates a new device handler. lan may be nil.
-func NewDeviceHandler(dm *device.Manager, db *pgxpool.Pool, lan PhoneLAN, logger *slog.Logger) *DeviceHandler {
+// VPNHealth reports which VPN profiles' tunnels are down.
+type VPNHealth interface {
+	DownProfiles() map[string]bool
+}
+
+// NewDeviceHandler creates a new device handler. lan and vpnHealth may be nil.
+func NewDeviceHandler(dm *device.Manager, db *pgxpool.Pool, lan PhoneLAN, vpnHealth VPNHealth, logger *slog.Logger) *DeviceHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -34,6 +40,7 @@ func NewDeviceHandler(dm *device.Manager, db *pgxpool.Pool, lan PhoneLAN, logger
 		screenshotCache: dm.ScreenshotCache(),
 		db:              db,
 		lan:             lan,
+		vpnHealth:       vpnHealth,
 		logger:          logger.With("handler", "devices"),
 	}
 }
@@ -120,6 +127,11 @@ func (h *DeviceHandler) mergeDevices(c *gin.Context) ([]device.DeviceInfo, error
 		adbMap[adbDevices[i].Serial] = &adbDevices[i]
 	}
 
+	var vpnDown map[string]bool
+	if h.vpnHealth != nil {
+		vpnDown = h.vpnHealth.DownProfiles()
+	}
+
 	// 3. Merge: compute status for each DB device
 	now := time.Now()
 	var statusUpdates []struct {
@@ -140,6 +152,7 @@ func (h *DeviceHandler) mergeDevices(c *gin.Context) ([]device.DeviceInfo, error
 			Status:         d.Status,
 			VPNProfileID:   d.VPNProfileID,
 			VPNProfileName: d.VPNProfileName,
+			VPNDown:        d.VPNProfileID != "" && vpnDown[d.VPNProfileID],
 		}
 
 		if adb, ok := adbMap[d.Serial]; ok {
@@ -450,8 +463,9 @@ func (h *DeviceHandler) DeleteDevice(c *gin.Context) {
 
 // StartSessionRequest represents a request to start a scrcpy session.
 type StartSessionRequest struct {
-	MaxSize int `json:"max_size"`
-	MaxFPS  int `json:"max_fps"`
+	Quality string `json:"quality"`
+	MaxSize int    `json:"max_size"`
+	MaxFPS  int    `json:"max_fps"`
 }
 
 // StartSession starts a scrcpy session for a device.
@@ -463,10 +477,16 @@ func (h *DeviceHandler) StartSession(c *gin.Context) {
 		req = StartSessionRequest{}
 	}
 
-	session, err := h.deviceManager.StartSession(c.Request.Context(), serial, device.SessionOptions{
-		MaxSize: req.MaxSize,
-		MaxFPS:  req.MaxFPS,
-	})
+	opts := device.SessionOptions{MaxSize: req.MaxSize, MaxFPS: req.MaxFPS}
+	if req.Quality != "" {
+		q, err := device.ParseQuality(req.Quality)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		opts = device.FullOptions(q)
+	}
+	session, err := h.deviceManager.StartSession(c.Request.Context(), serial, opts)
 	if err != nil {
 		h.logger.Error("failed to start session", "serial", serial, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -498,7 +518,7 @@ func (h *DeviceHandler) StopSession(c *gin.Context) {
 
 // UpgradeSessionRequest is the optional body of POST .../session/upgrade.
 type UpgradeSessionRequest struct {
-	// Quality is low, medium or high (default medium).
+	// Quality is mobile, low, medium or high (default medium).
 	Quality string `json:"quality"`
 	// Change marks a viewer that is already watching switching level, so
 	// it isn't counted as another full-quality viewer.

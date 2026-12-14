@@ -93,8 +93,18 @@ func main() {
 	// Initialize JWT manager
 	jwtManager := auth.NewJWTManager(cfg.JWTSecret, cfg.JWTExpirySecs)
 
+	// UDP is optional. A failed bind must not prevent WebSocket viewing.
+	rtc, err := handlers.ListenRTC(cfg.RTCPort, cfg.RTCIP)
+	if err != nil {
+		logger.Warn("WebRTC unavailable, using WebSocket video", "error", err)
+	} else if rtc != nil {
+		defer rtc.Close()
+		logger.Info("WebRTC listening", "udp_port", cfg.RTCPort)
+	}
+
 	// Set up router
 	routerCfg := api.RouterConfig{
+		RTC:            rtc,
 		DeviceManager:  dm,
 		DB:             db,
 		JWTManager:     jwtManager,
@@ -125,6 +135,11 @@ func main() {
 
 	// The phone network takes its port (profiles' tables are in by now),
 	// fencing it before the NIC arrives. On shutdown it gives the NIC back.
+	// Watch every tunnel's handshakes and say when one is dead. Its own
+	// lifetime context: ctx above is only for startup.
+	healthCtx, stopHealth := context.WithCancel(context.Background())
+	healthDone := vpnSvc.WatchHealth(healthCtx, 30*time.Second)
+
 	lanCtx, stopLAN := context.WithCancel(context.Background())
 	lanDone := make(chan struct{})
 	go func() {
@@ -150,6 +165,8 @@ func main() {
 	logger.Info("shutting down...")
 	stopLAN()
 	<-lanDone
+	stopHealth()
+	<-healthDone
 	stopHealthCheck()
 	stopProtectedWatch()
 	dm.Shutdown()

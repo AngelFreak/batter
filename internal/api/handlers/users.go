@@ -199,12 +199,20 @@ func (h *UserHandler) UpdateUser(c *gin.Context) {
 		return
 	}
 
+	tx, err := h.db.Begin(c.Request.Context())
+	if err != nil {
+		h.logger.Error("failed to begin user update", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update user"})
+		return
+	}
+	defer tx.Rollback(c.Request.Context()) //nolint:errcheck
+
 	if req.Role != nil {
 		if *req.Role != "admin" && *req.Role != "operator" && *req.Role != "viewer" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "role must be admin, operator, or viewer"})
 			return
 		}
-		_, err := h.db.Exec(c.Request.Context(),
+		_, err := tx.Exec(c.Request.Context(),
 			"UPDATE users SET role = $1 WHERE id = $2", *req.Role, targetUserID,
 		)
 		if err != nil {
@@ -215,7 +223,7 @@ func (h *UserHandler) UpdateUser(c *gin.Context) {
 	}
 
 	if req.DisplayName != nil {
-		_, err := h.db.Exec(c.Request.Context(),
+		_, err := tx.Exec(c.Request.Context(),
 			"UPDATE users SET display_name = $1 WHERE id = $2", *req.DisplayName, targetUserID,
 		)
 		if err != nil {
@@ -226,7 +234,7 @@ func (h *UserHandler) UpdateUser(c *gin.Context) {
 	}
 
 	if req.IsActive != nil {
-		_, err := h.db.Exec(c.Request.Context(),
+		_, err := tx.Exec(c.Request.Context(),
 			"UPDATE users SET is_active = $1 WHERE id = $2", *req.IsActive, targetUserID,
 		)
 		if err != nil {
@@ -234,6 +242,22 @@ func (h *UserHandler) UpdateUser(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update user"})
 			return
 		}
+	}
+
+	// Role and active-state changes are security boundary changes. Revoke
+	// refresh sessions so every future token requires fresh authentication.
+	if req.Role != nil || req.IsActive != nil {
+		if _, err := tx.Exec(c.Request.Context(), "DELETE FROM auth_sessions WHERE user_id = $1", targetUserID); err != nil {
+			h.logger.Error("failed to revoke user sessions", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update user"})
+			return
+		}
+	}
+
+	if err := tx.Commit(c.Request.Context()); err != nil {
+		h.logger.Error("failed to commit user update", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update user"})
+		return
 	}
 
 	h.logger.Info("user updated", "target_user_id", targetUserID, "updated_by", c.GetString("username"))
@@ -367,7 +391,15 @@ func (h *UserHandler) ResetPassword(c *gin.Context) {
 		return
 	}
 
-	result, err := h.db.Exec(c.Request.Context(),
+	tx, err := h.db.Begin(c.Request.Context())
+	if err != nil {
+		h.logger.Error("failed to begin password reset", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reset password"})
+		return
+	}
+	defer tx.Rollback(c.Request.Context()) //nolint:errcheck
+
+	result, err := tx.Exec(c.Request.Context(),
 		"UPDATE users SET password_hash = $1 WHERE id = $2", hash, targetUserID,
 	)
 	if err != nil {
@@ -375,9 +407,18 @@ func (h *UserHandler) ResetPassword(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reset password"})
 		return
 	}
-
 	if result.RowsAffected() == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+		return
+	}
+	if _, err := tx.Exec(c.Request.Context(), "DELETE FROM auth_sessions WHERE user_id = $1", targetUserID); err != nil {
+		h.logger.Error("failed to revoke sessions after password reset", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reset password"})
+		return
+	}
+	if err := tx.Commit(c.Request.Context()); err != nil {
+		h.logger.Error("failed to commit password reset", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reset password"})
 		return
 	}
 

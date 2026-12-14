@@ -8,6 +8,35 @@ baseline §2.7.
 
 ## Unreleased
 
+### Added: Batter says when a VPN tunnel is dead
+
+Phones on a profile whose WireGuard tunnel stops getting handshakes no longer
+lose their internet silently. Batter checks every enabled profile's tunnel every
+30 seconds. It reports a tunnel as down once it has been trying to handshake
+with no answer for more than 3 minutes. In practice that is 3 to 5 minutes
+after the server stops answering, as long as something is trying to send.
+
+- The **VPN page** shows the real state: Tunnel up, Connecting, Tunnel idle,
+  Partly down, or **No handshake since …**. It no longer shows "Tunnel up" for an
+  interface that exists but carries nothing. A down profile gets a banner that
+  says how many phones have no internet and since when.
+- **Device cards** and the **viewer** show **No internet: VPN down** for phones
+  on that profile. The dashboard's **Attention** filter includes them; a phone
+  that is streaming still counts as streaming.
+- The server log gets one warning when a tunnel goes down
+  (`vpn: tunnel down: no handshake; its phones have no internet`, with the
+  profile, the last handshake and the number of phones). It gets one line when
+  the tunnel is back up (`vpn: tunnel back up`, with how long it was down).
+  The startup line now reads `vpn: tunnel configured; waiting for a
+  handshake`, because a configured tunnel isn't yet a working one.
+- The API's VPN profiles carry `tunnel` (state, reason, last handshake, down
+  since), and devices carry `vpn_down`.
+
+Nothing about routing changes. Phones on a dead tunnel still have no internet
+at all: the kill switch is unchanged, and they never fall back to a direct
+connection. On 2026-12-14 a tunnel on prod had had no handshake for 10 days,
+and nothing in Batter said so.
+
 ### Added: the screen says when an app hides it from capture
 
 Some apps (banking, password managers, Signal with screen security) mark their

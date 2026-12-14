@@ -2,10 +2,13 @@ package handlers
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"net/http"
+	"sync/atomic"
 	"time"
 
+	"github.com/XpertaDK/batter/internal/device"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	ws "github.com/gorilla/websocket"
@@ -36,8 +39,9 @@ func (h *DeviceWSHandler) AudioStream(c *gin.Context) {
 	defer conn.Close()
 
 	// Read loop to detect client disconnect, which also ends the wait below.
-	// Listeners only send control frames; the read loop notices them
-	// leaving (close, error, or no pong within pongWait).
+	// Keep status and codec config flowing even when this viewer mutes.
+	var muted atomic.Bool
+	muted.Store(c.Query("muted") == "1")
 	conn.SetReadLimit(maxVideoClientMessage)
 	done := make(chan struct{})
 	defer close(done)
@@ -46,8 +50,17 @@ func (h *DeviceWSHandler) AudioStream(c *gin.Context) {
 	go func() {
 		defer close(gone)
 		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
+			kind, data, err := conn.ReadMessage()
+			if err != nil {
 				return
+			}
+			if kind == ws.TextMessage {
+				switch string(data) {
+				case "mute":
+					muted.Store(true)
+				case "unmute":
+					muted.Store(false)
+				}
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(h.pongWait))
 		}
@@ -91,6 +104,9 @@ func (h *DeviceWSHandler) AudioStream(c *gin.Context) {
 		case msg, ok := <-audioCh:
 			if !ok {
 				return
+			}
+			if muted.Load() && binary.BigEndian.Uint64(msg)&device.PacketFlagConfig == 0 {
+				continue
 			}
 			if err := h.write(conn, ws.BinaryMessage, msg); err != nil {
 				h.logger.Debug("audio client disconnected", "serial", serial, "client", clientID)
