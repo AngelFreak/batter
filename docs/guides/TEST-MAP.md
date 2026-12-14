@@ -102,3 +102,48 @@ All checked in the walk on 2026-11-17 unless marked. The walk checks for no side
 | Wizard | Add device | "STEP 1 OF 7", the scan lists FAKE01 | walk |
 | Reconnect modal | attention banner, then Reconnect | Opens as a dialog | walk (stubbed) |
 | Screen-lock panel | wizard prepare step | **Not reached in the walk** | — |
+
+## VPN tunnel health (2026-12-14)
+
+Plan: `plans/2026-12-14-vpn-tunnel-health.md`. Evidence and screenshots:
+`plans/progress/2026-12-14-vpn-tunnel-health.md`.
+
+Rig key addition: **docker** means `make test-vpn`: the real image, real kernel
+WireGuard, two throwaway WireGuard servers.
+
+### Functions
+
+| Function | Evidence | Rig |
+|---|---|---|
+| A fresh handshake reads up, with the 1 s truncation margin | `TestHealthFreshHandshakeIsUpWithinMargin`: up at 180 s and 181 s, idle at 182 s | unit |
+| A dead tunnel is down only after attempts are confirmed unanswered | `TestHealthDeadTunnelIsDownAfterConfirmation`: tx rising past the session's life reads connecting, then down at the next probe, with `last_handshake`, `down_since` and `checked_at` | unit |
+| An idle tunnel is never reported down | `TestHealthIdleTunnelWithFlatTxStaysIdle` (no transitions over 3800 s); `TestHealthGrowthInASessionsLastSecondsIsNotEvidence` | unit |
+| The first packet after hours idle is not an outage | `TestHealthFirstPacketAfterLongIdleIsNotAnOutage`; `TestHealthResponderTrafficWithPromptHandshakeIsUp` | unit |
+| A new profile that never answers is down after the grace period, even after WireGuard stops retrying | `TestHealthBurstThenQuietOnNewProfileIsDownAfterGrace`: connecting through 181 s, down at 182 s | unit |
+| Down is sticky; recovery is logged once and clears the evidence | `TestHealthDownIsStickyAndRecoversOnce` (`down_for` 750 s); `TestHealthEvidenceIsClearedOnRecovery` | unit |
+| Known blind spot: a failed burst inside a session's life reads idle | `TestHealthEstablishedTunnelBlindSpot`: idle at 200 s, down once traffic retries after the session's life | unit |
+| Peers are tracked apart; a profile is down only when every peer is | `TestHealthPeersKeepSeparateBaselines`; `TestHealthProfileDownOnlyWhenEveryPeerIsDown` (single, 0/1+128/1, the asymmetric 0/1+128/2+192/2 split, all dead) | unit |
+| Degraded → down → up logs two warnings and one recovery | `TestHealthEscalationLogsDegradedThenDownThenRecovery`; `TestHealthDownToDegradedIsLogged` | unit |
+| A re-apply resets the sampling but keeps the outage open until up | `TestHealthReapplyResetsSamplingButKeepsTheOutage`; `TestReapplyKeepsTheOutageOpenUntilUp` | unit; DB |
+| The probe runs only `ip -o link show` and `wg show dump`, reads tx (not rx), and treats incomplete or failed output as "can't tell" without echoing it | `TestProbeReadsHandshakeAndTx`, `TestProbeInterfaceStates`, `TestProbeFailuresAreErrorsNotOutages`, `TestProbeCancelledIsAnErrorEvenIfOutputSaysMissing`, `TestCheckHealthRunsOnlyReadCommands` | unit; DB |
+| Wired path: CheckHealth → profile `tunnel`, DownProfiles, one WARN with phones and no keys, one recovery INFO | `TestCheckHealthReportsADeadTunnelOnce` | DB |
+| A failed apply (firewall, kill switch or bring-up) is down at once | `TestApplyFailureIsDownBeforeAnyCheck` | DB |
+| Disable and delete end the outage | `TestDisableAndDeleteEndTheOutage` | DB |
+| A failed probe keeps the last state; one warning per streak | `TestProbeFailureKeepsTheLastState` | DB |
+| The watcher skips while an apply holds the profiles, stops on cancel, and is race-free | `TestCheckHealthSkipsWhileProfilesAreBusy`, `TestWatchHealthStopsWhenCancelled`, `TestHealthIsRaceFree` (`go test -race`) | DB |
+| `vpn_down` on `/devices` and `/devices/:serial`, only for phones on the down profile; RBAC unchanged; names carry no health | `TestDevicesFlagPhonesOnADeadTunnel` (real router) | DB + adb |
+| Real kernel WireGuard: a stopped server is reported down once (interface still UP, tx rising), the other profile stays up, and it recovers without a re-apply | `test/vpnit` "tunnel health: …" subtests | docker |
+
+### Viewpoints
+
+| Viewpoint | Evidence | Rig |
+|---|---|---|
+| VPN page header chip per state; never "Tunnel up" without a handshake | `vpn-tunnel.test.ts` (every state; the prod case of an UP interface with a 10-day-old handshake) | unit |
+| VPN page banner: phones, since when, what to do; none for apply_failed | `vpn-tunnel.test.ts` | unit |
+| "No internet: VPN down" chip, independent of device status | `device-status.test.ts` (streaming and disconnected phones) | unit |
+| Dashboard Attention includes vpn_down; streaming count unchanged | `dashboard-filter.test.ts` | unit |
+| The VPN page, device card, Attention filter and viewer in a browser | See the progress notes for screenshots and the rig used | Chrome |
+
+Mutation-checked 2026-12-14: 25 mutations of the production code, listed with
+their results in the progress notes. Every one fails at least one row above.
+

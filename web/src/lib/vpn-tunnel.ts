@@ -25,7 +25,8 @@ export function tunnelView(p: Profile, now: number): StatusView {
     hint,
     code,
   });
-  if (!p.enabled) return v('Off', 'muted', 'ring', 'off', 'Its phones have no internet.');
+  // The page says "Its phones have no internet" beside it already.
+  if (!p.enabled) return v('Off', 'muted', 'ring', 'off');
   const t = p.tunnel;
   switch (t?.state) {
     case 'up':
