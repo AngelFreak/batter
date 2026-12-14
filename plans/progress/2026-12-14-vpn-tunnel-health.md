@@ -278,6 +278,27 @@ traffic. No other merge blockers. The banner now says part of the traffic may be
 getting through, and the test rejects "have no internet". Putting the outage claim
 back makes 1 web test fail.
 
+### Round 6 (2026-12-14): APPROVE
+
+Codex reviewed `c1f6b2c` (`plans/reviews/2026-12-14-vpn-tunnel-health-codex-code-r6.md`):
+**APPROVE**. Finding 15 is resolved, with no new merge blockers. Over six rounds it
+raised 15 findings (two high), and all are fixed. GLM could not review the code
+either: its account had no balance, as at the plan stage.
+
 #### Re-runs after the fixes
 
 - **`test/vpnit`** on `7ace1a4` (round-1 fixes): **PASS** in 484 s, every subtest.
+- **`test/vpnit`** on `d03aa11` (round-2 fixes): **PASS** in 442 s, every subtest.
+- **`test/vpnit`** on `6a550cc` (round-3 fixes; the later commits change only web
+  text): **PASS** in 467 s, every subtest.
+- **Browser walk** on the `6a550cc` image, same rig as above:
+  - PL1 read `down` at 09:52, about 3.6 minutes after it was created;
+  - exactly one "tunnel down: no handshake" WARN, with `phones=2`;
+  - the screenshots in `2026-12-14-vpn-tunnel-health/` are from this walk. The
+    banner reads "WireGuard tries again whenever its phones send something".
+  - The partial-recovery and stale states need multiple peers or failing probes,
+    which this rig doesn't produce; they are covered by `vpn-tunnel.test.ts`.
+  - The first attempt to start this stack, right after the vpnit run, ended with
+    the Batter container exiting with code 1. Its logs went with the stack's
+    teardown, so the cause is unknown. A second start with the same image and
+    script came up normally.

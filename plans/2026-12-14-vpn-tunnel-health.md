@@ -1,7 +1,7 @@
 # Plan: say when a VPN profile's tunnel is dead
 
 **Date:** 2026-12-14 · **Branch:** `feature/vpn-tunnel-health` (worktree, from `main` @ 38f575e)
-**Status:** approved by Codex (round 4); built; code review fixes in
+**Status:** plan approved by Codex (round 4); built; code approved by Codex (code review round 6)
 
 **Roles:** Orchestrator, Tech Architect, Coder: Claude Opus 5.5. Reviewer (plan and
 code): Codex (OpenAI, different vendor); GLM was asked but blocked. See [Review](#review). Founder: approves the
@@ -525,6 +525,7 @@ The founder said on 2026-12-14 to go ahead once Codex approves.
 four medium, three low. All eight were fixed. Round 2 resolved six, partly reopened two, and raised four
 more (one high: lock occupancy); all were fixed. Round 3 resolved those and raised two
 mediums (per-peer reconciliation, the watcher's period); both were fixed. Round 4 resolved those
-and found one last blocker (partial recovery of a down profile), fixed. See the progress notes
+and found one last blocker (partial recovery of a down profile), fixed; round 5 tightened its
+banner, and **round 6 approved** with no merge blockers. See the progress notes
 (`plans/progress/2026-12-14-vpn-tunnel-health.md`, "Code review"). Finding 3 withdrew
 the mixed-peer deviation, so the plan's rule that up means every peer is up stands.
