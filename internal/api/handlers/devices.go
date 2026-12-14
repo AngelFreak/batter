@@ -20,12 +20,18 @@ type DeviceHandler struct {
 	deviceManager   *device.Manager
 	screenshotCache *device.ScreenshotCache
 	db              *pgxpool.Pool
-	lan             PhoneLAN // nil without a phone network
+	lan             PhoneLAN  // nil without a phone network
+	vpnHealth       VPNHealth // nil without VPN profiles
 	logger          *slog.Logger
 }
 
-// NewDeviceHandler creates a new device handler. lan may be nil.
-func NewDeviceHandler(dm *device.Manager, db *pgxpool.Pool, lan PhoneLAN, logger *slog.Logger) *DeviceHandler {
+// VPNHealth reports which VPN profiles' tunnels are down.
+type VPNHealth interface {
+	DownProfiles() map[string]bool
+}
+
+// NewDeviceHandler creates a new device handler. lan and vpnHealth may be nil.
+func NewDeviceHandler(dm *device.Manager, db *pgxpool.Pool, lan PhoneLAN, vpnHealth VPNHealth, logger *slog.Logger) *DeviceHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -34,6 +40,7 @@ func NewDeviceHandler(dm *device.Manager, db *pgxpool.Pool, lan PhoneLAN, logger
 		screenshotCache: dm.ScreenshotCache(),
 		db:              db,
 		lan:             lan,
+		vpnHealth:       vpnHealth,
 		logger:          logger.With("handler", "devices"),
 	}
 }
@@ -120,6 +127,11 @@ func (h *DeviceHandler) mergeDevices(c *gin.Context) ([]device.DeviceInfo, error
 		adbMap[adbDevices[i].Serial] = &adbDevices[i]
 	}
 
+	var vpnDown map[string]bool
+	if h.vpnHealth != nil {
+		vpnDown = h.vpnHealth.DownProfiles()
+	}
+
 	// 3. Merge: compute status for each DB device
 	now := time.Now()
 	var statusUpdates []struct {
@@ -140,6 +152,7 @@ func (h *DeviceHandler) mergeDevices(c *gin.Context) ([]device.DeviceInfo, error
 			Status:         d.Status,
 			VPNProfileID:   d.VPNProfileID,
 			VPNProfileName: d.VPNProfileName,
+			VPNDown:        d.VPNProfileID != "" && vpnDown[d.VPNProfileID],
 		}
 
 		if adb, ok := adbMap[d.Serial]; ok {

@@ -6,7 +6,7 @@ import { MoreVertical, Pencil, ShieldCheck, Trash2 } from 'lucide-react';
 import { DeviceThumbnailPlayer } from '@/lib/device-video-thumbnail';
 import { DeviceInfo, fetchScreenshot } from '@/lib/api';
 import { networkLabel, networkState } from '@/lib/device-network';
-import { deviceStatus, streamStatus } from '@/lib/device-status';
+import { deviceStatus, streamStatus, vpnStatus } from '@/lib/device-status';
 import { displayName } from '@/lib/dashboard-filter';
 import { Button, Menu, StatusChip, StatusGlyph, cx } from '@/components/ui';
 
@@ -89,6 +89,7 @@ export function DeviceCard({ device, onEdit, onDelete, onReconnect }: DeviceCard
   }, [device.serial, device.has_session, visible]);
 
   const status = deviceStatus(device);
+  const internet = vpnStatus(device);
   const isDisconnected = device.status !== 'connected';
   const name = displayName(device);
   const href = `/devices/${encodeURIComponent(device.serial)}`;
@@ -186,6 +187,7 @@ export function DeviceCard({ device, onEdit, onDelete, onReconnect }: DeviceCard
         </div>
 
         <StatusChip status={status} withHint={false} />
+        {internet && <StatusChip status={internet} />}
 
         {(showNetwork || device.vpn_profile_name) && (
           <div className="flex min-w-0 flex-col gap-0.5 text-[13px] leading-snug text-vx-fg-muted">

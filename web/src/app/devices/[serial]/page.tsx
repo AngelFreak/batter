@@ -13,6 +13,7 @@ import { getDevice, startSession, stopSession, upgradeSession, downgradeSession,
 import { errorMessage } from '@/lib/api-error';
 import { getToken } from '@/lib/auth';
 import { displayName } from '@/lib/dashboard-filter';
+import { vpnStatus } from '@/lib/device-status';
 import { networkState } from '@/lib/device-network';
 import { useUser } from '@/lib/use-user';
 import { QUALITY_LEVELS, storedQuality, storeQuality, upgradeAtStoredQuality, type VideoQuality } from '@/lib/video-quality';
@@ -193,7 +194,12 @@ export default function DeviceDetailPage() {
 
   return (
     <div className="flex h-full flex-col overflow-y-auto">
-      <ViewerHeader name={name} serial={serial} live={showViewer ? (live ?? undefined) : undefined}>
+      <ViewerHeader
+        name={name}
+        serial={serial}
+        live={showViewer ? (live ?? undefined) : undefined}
+        internet={device ? vpnStatus(device) : null}
+      >
         {headerActions}
       </ViewerHeader>
 

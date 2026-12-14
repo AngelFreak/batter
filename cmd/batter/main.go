@@ -134,6 +134,11 @@ func main() {
 
 	// The phone network takes its port (profiles' tables are in by now),
 	// fencing it before the NIC arrives. On shutdown it gives the NIC back.
+	// Watch every tunnel's handshakes and say when one is dead. Its own
+	// lifetime context: ctx above is only for startup.
+	healthCtx, stopHealth := context.WithCancel(context.Background())
+	healthDone := vpnSvc.WatchHealth(healthCtx, 30*time.Second)
+
 	lanCtx, stopLAN := context.WithCancel(context.Background())
 	lanDone := make(chan struct{})
 	go func() {
@@ -159,6 +164,8 @@ func main() {
 	logger.Info("shutting down...")
 	stopLAN()
 	<-lanDone
+	stopHealth()
+	<-healthDone
 	stopHealthCheck()
 	dm.Shutdown()
 	db.Close()

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/netip"
 	"os"
 	"strings"
@@ -34,9 +35,23 @@ type Service struct {
 	// CheckExitAs reports the public IP that uid's traffic leaves from; nil
 	// if unavailable.
 	CheckExitAs func(ctx context.Context, uid uint32) (string, error)
+	// StaleAfter is how old a handshake may be before the tunnel counts as
+	// not carrying traffic; 0 = DefaultStaleAfter.
+	StaleAfter time.Duration
+	// Now is the clock; nil = time.Now.
+	Now func() time.Time
 
 	mu   sync.Mutex
 	errs map[Slot]error // last apply error per slot
+	// health is each enabled profile's tunnel health. Lock order: mu, then
+	// health's own lock; never the reverse.
+	health healthTracker
+	// healthResume is the profile a health round ran out of time before;
+	// the next round starts there. Guarded by mu.
+	healthResume string
+	// onHealthBusy, if set, is called when a round finds the profiles
+	// busy. For tests.
+	onHealthBusy func()
 }
 
 // Assignment is where a phone's traffic goes: its profile's routing table,
@@ -48,13 +63,16 @@ type Assignment struct {
 
 // ProfileInfo describes a profile for admins. It never contains secrets.
 type ProfileInfo struct {
-	ID         string         `json:"id"`
-	Name       string         `json:"name"`
-	Enabled    bool           `json:"enabled"`
-	Devices    int            `json:"devices"` // phones assigned to it
-	Config     RedactedConfig `json:"config"`
-	Status     *Status        `json:"status,omitempty"`
-	ApplyError string         `json:"apply_error,omitempty"`
+	ID      string         `json:"id"`
+	Name    string         `json:"name"`
+	Enabled bool           `json:"enabled"`
+	Devices int            `json:"devices"` // phones assigned to it
+	Config  RedactedConfig `json:"config"`
+	Status  *Status        `json:"status,omitempty"`
+	// Tunnel says whether the tunnel carries traffic (enabled profiles
+	// only). Status.Up only says the interface exists.
+	Tunnel     *TunnelHealth `json:"tunnel,omitempty"`
+	ApplyError string        `json:"apply_error,omitempty"`
 }
 
 // ProfileName is what non-admins may see of a profile.
@@ -201,6 +219,9 @@ func (s *Service) Delete(ctx context.Context, id string) ([]string, error) {
 	// the flushed table and fall to the LAN's catch-all.
 	s.tunnels().teardown(ctx, p.slot)
 	delete(s.errs, p.slot)
+	if s.health.drop(p.id) {
+		s.Logger.Info("vpn: tunnel down ended: profile deleted", "profile", p.name)
+	}
 	s.Logger.Info("vpn profile deleted", "profile", p.name, "slot", p.slot, "unassigned", serials)
 	return serials, nil
 }
@@ -384,6 +405,11 @@ func (s *Service) apply(ctx context.Context, p *profile) {
 	if s.errs == nil {
 		s.errs = map[Slot]error{}
 	}
+	if p.enabled {
+		s.health.reset(p.id, s.now())
+	} else if s.health.drop(p.id) {
+		s.Logger.Info("vpn: tunnel down ended: profile disabled", "profile", p.name)
+	}
 	t := s.tunnels()
 	err := t.installFirewall(ctx)
 	if err == nil {
@@ -393,6 +419,7 @@ func (s *Service) apply(ctx context.Context, p *profile) {
 		t.takeDown(ctx, p.slot)
 		s.errs[p.slot] = err
 		s.Logger.Error("vpn: kill switch not installed; tunnel kept down", "profile", p.name, "error", err)
+		s.applyFailed(ctx, p)
 		return
 	}
 	if !p.enabled {
@@ -404,8 +431,22 @@ func (s *Service) apply(ctx context.Context, p *profile) {
 	s.errs[p.slot] = err
 	if err != nil {
 		s.Logger.Error("vpn: tunnel not up; its phones have no internet until it is", "profile", p.name, "error", err)
+		s.applyFailed(ctx, p)
 	} else {
-		s.Logger.Info("vpn: tunnel up", "profile", p.name, "iface", p.slot.iface())
+		s.Logger.Info("vpn: tunnel configured; waiting for a handshake", "profile", p.name, "iface", p.slot.iface())
+	}
+}
+
+// applyFailed publishes a failed apply of an enabled profile as down, so
+// its phones are flagged without waiting for a health check.
+func (s *Service) applyFailed(ctx context.Context, p *profile) {
+	if !p.enabled {
+		return
+	}
+	if tr, ok := s.health.applyFailed(p.id, s.now()); ok {
+		// No phone count: the apply's context may be nearly spent, and the
+		// profiles after this one still need it.
+		s.logTransition(ctx, p, tr, false)
 	}
 }
 
@@ -423,6 +464,11 @@ func (s *Service) info(ctx context.Context, p *profile) (ProfileInfo, error) {
 	}
 	if p.enabled {
 		info.Status = s.tunnels().status(ctx, p.slot)
+		h := s.health.get(p.id)
+		if h.CheckedAt != nil && h.Reason != ReasonApplyFailed && s.now().Sub(*h.CheckedAt) > StaleCheckAfter {
+			h.Stale = true
+		}
+		info.Tunnel = &h
 	}
 	return info, nil
 }
@@ -499,4 +545,211 @@ func nameTaken(err error, name string) error {
 		return &ConfigError{fmt.Sprintf("a profile named %q already exists", name)}
 	}
 	return err
+}
+
+func (s *Service) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s *Service) staleAfter() time.Duration {
+	if s.StaleAfter > 0 {
+		return s.StaleAfter
+	}
+	return DefaultStaleAfter
+}
+
+// DownProfiles returns the ids of profiles whose tunnel is down: nothing
+// their phones send gets through. It never waits on an apply.
+func (s *Service) DownProfiles() map[string]bool {
+	return s.health.down()
+}
+
+// CheckHealth probes every enabled profile's tunnel once and logs changes
+// of state. It skips the round (returning false) while an apply or another
+// request holds the profiles, so it never sees a half-recreated tunnel and
+// never blocks shutdown; it also returns false if the profiles can't be
+// loaded. ctx is the watcher's lifetime: its end stops the round, while a
+// hanging probe or query only times out on its own.
+func (s *Service) CheckHealth(ctx context.Context) bool {
+	return s.checkRound(ctx) == roundRan
+}
+
+type roundResult int
+
+const (
+	roundRan roundResult = iota
+	roundBusy
+	roundFailed
+)
+
+func (s *Service) checkRound(ctx context.Context) roundResult {
+	if !s.mu.TryLock() {
+		if s.onHealthBusy != nil {
+			s.onHealthBusy()
+		}
+		return roundBusy
+	}
+	defer s.mu.Unlock()
+	// The round holds s.mu, so it gets a budget; requests wait behind it.
+	round, cancelRound := context.WithTimeout(ctx, healthRoundBudget)
+	defer cancelRound()
+	lctx, cancel := context.WithTimeout(round, healthQueryTimeout)
+	profiles, err := s.load(lctx, s.DB, "")
+	cancel()
+	if err != nil {
+		if ctx.Err() == nil {
+			s.Logger.Warn("vpn: tunnel health check skipped", "error", err)
+		}
+		return roundFailed
+	}
+	profiles = resumeAt(profiles, s.healthResume)
+	s.healthResume = ""
+	t := s.tunnels()
+	for _, p := range profiles {
+		if !p.enabled || s.errs[p.slot] != nil {
+			continue // disabled, or apply_failed is already published
+		}
+		pctx, cancel := context.WithTimeout(round, healthProbeTimeout)
+		res, err := t.probe(pctx, p.slot, p.cfg)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return roundFailed // shutting down: not a finding
+			}
+			if round.Err() != nil {
+				// The budget ran out (a probe started after it fails at
+				// once): this profile goes first next round.
+				s.healthResume = p.id
+				break
+			}
+			if s.health.probeFailed(p.id) {
+				// err never carries command output (see errProbe).
+				s.Logger.Warn("vpn: tunnel health check failed; keeping the last state", "profile", p.name, "error", err)
+			}
+			continue
+		}
+		if tr, ok := s.health.observe(p.id, res, s.now(), s.staleAfter()); ok {
+			s.logTransition(round, p, tr, true)
+		}
+	}
+	return roundRan
+}
+
+// resumeAt rotates profiles so the one with id comes first; unchanged if
+// id is empty or gone.
+func resumeAt(profiles []*profile, id string) []*profile {
+	for i, p := range profiles {
+		if p.id == id && i > 0 {
+			return append(append([]*profile{}, profiles[i:]...), profiles[:i]...)
+		}
+	}
+	return profiles
+}
+
+// WatchHealth runs a health round now and then every interval until ctx
+// ends. The returned channel closes once it has stopped.
+func (s *Service) WatchHealth(ctx context.Context, every time.Duration) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(every)
+		defer tick.Stop()
+		for {
+			s.watchRound(ctx)
+			// Keep the period, but drop a tick that came due during the
+			// round: no catch-up round right behind an overrun.
+			select {
+			case <-tick.C:
+			default:
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	return done
+}
+
+// watchRound runs one round, retrying after a short random wait while the
+// profiles are busy, so a request polled on a similar period can't keep
+// every round from running.
+func (s *Service) watchRound(ctx context.Context) {
+	for try := 0; ; try++ {
+		if s.checkRound(ctx) != roundBusy {
+			return
+		}
+		if try == healthBusyRetries {
+			s.Logger.Debug("vpn: tunnel health round skipped; profiles busy")
+			return
+		}
+		wait := time.NewTimer(healthRetryMin + rand.N(healthRetryJitter))
+		select {
+		case <-ctx.Done():
+			wait.Stop()
+			return
+		case <-wait.C:
+		}
+	}
+}
+
+// logTransition logs a change of a profile's tunnel state. Called with
+// s.mu held. countPhones adds how many phones use the profile, when a
+// bounded query can tell.
+func (s *Service) logTransition(ctx context.Context, p *profile, tr transition, countPhones bool) {
+	h := tr.health
+	lastHandshake := "never"
+	if h.LastHandshake != nil {
+		lastHandshake = h.LastHandshake.Format(time.RFC3339)
+	}
+	attrs := []any{"profile", p.name, "iface", p.slot.iface(), "last_handshake", lastHandshake}
+	switch {
+	case tr.to == TunnelDown:
+		if countPhones {
+			if n, ok := s.phonesOn(ctx, p.id); ok {
+				attrs = append(attrs, "phones", n)
+			}
+		}
+		switch h.Reason {
+		case ReasonNotRunning:
+			s.Logger.Warn("vpn: tunnel down: interface not running; its phones have no internet", attrs...)
+		case ReasonApplyFailed:
+			s.Logger.Warn("vpn: tunnel down: not applied; its phones have no internet", attrs...)
+		default:
+			s.Logger.Warn("vpn: tunnel down: no handshake; its phones have no internet", attrs...)
+		}
+	case tr.to == TunnelDegraded && tr.from == TunnelDown:
+		s.Logger.Info("vpn: tunnel partly back", append(attrs, "down_peers", downPeers(h))...)
+	case tr.to == TunnelDegraded:
+		s.Logger.Warn("vpn: tunnel degraded: some peers have no handshake", append(attrs, "down_peers", downPeers(h))...)
+	case tr.to == TunnelUp:
+		s.Logger.Info("vpn: tunnel back up", "profile", p.name, "iface", p.slot.iface(),
+			"down_for", tr.downFor.Round(time.Second).String())
+	}
+}
+
+// phonesOn counts the phones assigned to a profile, for a log line only.
+func (s *Service) phonesOn(ctx context.Context, id string) (int, bool) {
+	qctx, cancel := context.WithTimeout(ctx, healthQueryTimeout)
+	defer cancel()
+	var n int
+	if err := s.DB.QueryRow(qctx, "SELECT count(*) FROM devices WHERE vpn_profile_id = $1", id).Scan(&n); err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// downPeers lists the public keys (not secret) of peers that are down.
+func downPeers(h TunnelHealth) []string {
+	var out []string
+	for _, p := range h.Peers {
+		if p.State == TunnelDown {
+			out = append(out, p.PublicKey)
+		}
+	}
+	return out
 }
