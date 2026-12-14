@@ -29,17 +29,17 @@ type fakeSystem struct {
 	mu    sync.Mutex
 	log   []string
 	stdin map[string]string
-	fail  string // commands containing this fail
-	hang  string // commands containing this block until their context ends
-	dump  string // `wg show <iface> dump` output
+	fail  string   // commands containing this fail
+	hang  []string // commands containing any of these block until their context ends
+	dump  string   // `wg show <iface> dump` output
 }
 
 func (f *fakeSystem) run(ctx context.Context, stdin, name string, args ...string) ([]byte, error) {
 	cmd := name + " " + strings.Join(args, " ")
 	f.mu.Lock()
-	hang := f.hang
+	hang := slices.ContainsFunc(f.hang, func(h string) bool { return strings.Contains(cmd, h) })
 	f.mu.Unlock()
-	if hang != "" && strings.Contains(cmd, hang) {
+	if hang {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -73,6 +73,14 @@ func (f *fakeSystem) index(t *testing.T, prefix string) int {
 		t.Fatalf("no %q; ran:\n  %s", prefix, strings.Join(f.log, "\n  "))
 	}
 	return i
+}
+
+// hangOn makes commands containing any of these block until their context
+// ends; none clears it.
+func (f *fakeSystem) hangOn(cmds ...string) {
+	f.mu.Lock()
+	f.hang = cmds
+	f.mu.Unlock()
 }
 
 func (f *fakeSystem) has(prefix string) bool {

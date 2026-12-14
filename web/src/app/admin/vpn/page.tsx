@@ -340,13 +340,13 @@ export default function AdminVPNPage() {
                 {p.config.peers.flatMap((peer) => {
                   const live = p.status?.peers.find((s) => s.public_key === peer.public_key);
                   const health = p.tunnel?.peers.find((s) => s.public_key === peer.public_key);
-                  const word = p.enabled ? peerLabel(health, live?.latest_handshake, staleSince(p, Date.now()) !== null) : null;
+                  const word = p.enabled ? peerLabel(health, live?.latest_handshake, staleSince(p) !== null) : null;
                   return [
                     <Fact key={`${peer.public_key}-ep`} label="Endpoint">
                       <span className="font-mono text-[13px]">{live?.endpoint || peer.endpoint}</span>
                     </Fact>,
                     <Fact key={`${peer.public_key}-hs`} label="Latest handshake">
-                      {p.enabled ? formatHandshake(live?.latest_handshake) : '-'}
+                      {p.enabled ? formatHandshake(live ? live.latest_handshake : health?.last_handshake) : '-'}
                       {word && (
                         <span className={cx('ml-2 font-mono text-[11px] uppercase tracking-wide', word.warn ? 'text-vx-warn' : 'text-vx-fg-label')}>
                           {word.text}

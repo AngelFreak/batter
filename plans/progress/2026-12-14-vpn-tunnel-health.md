@@ -33,10 +33,11 @@ Plan: `plans/2026-12-14-vpn-tunnel-health.md`. Branch `feature/vpn-tunnel-health
   table only named the no-handshake message. The apply ERROR line is still there
   too, so an apply failure produces two lines.
 - **Admin page additions** (from the code review, findings 5 and 6):
-  - "Not checked since X" when the last successful check is over 3 minutes old;
-    apply failures are exempt, since they are never re-checked;
-  - a peer's handshake shown with "new handshake; checking" when it is newer than
-    the last check;
+  - "Not checked since X" when the server marks the health `stale`: the last
+    successful check is over 3 minutes old by the server's clock. Apply failures
+    are exempt, since they are never re-checked;
+  - a handshake newer than the last check reads "new handshake; checking" in the
+    peer row, and "New handshake; checking…" in the header, with no down banner;
   - the idle and down texts now claim only what Batter observed.
 - **Lint.** `npm run lint` can't run: the repo has no ESLint config, so `next lint`
   stops at its interactive setup prompt. This was already the case. Style is
@@ -193,3 +194,43 @@ that compiles (`WithCancel` instead of `WithTimeout`), and a test killed that to
 | peer word ignores newer handshake | killed: 1 web test fails |
 | peer word shown when stale | killed: 1 web test fails |
 | no per-probe timeout (WithCancel; re-run) | killed: TestHangingProbeCostsOnlyItsProfile: a hanging probe held the round |
+
+### Round 2 (2026-12-14)
+
+Codex reviewed the fixes in `7ace1a4`
+(`plans/reviews/2026-12-14-vpn-tunnel-health-codex-code-r2.md`) and returned
+**APPROVE WITH CHANGES**. It marked findings 1–4, 7 and 8 resolved, 5 and 6 only
+partly resolved, and raised four new findings:
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| 5 (med, cont.) | The banner still said "never had an answer" beside a newer live handshake; with no live status, a peer read "never · answering" | A handshake newer than the check turns the header into "New handshake; checking…" and drops the down banner. Without live status, the handshake time comes from the check | `vpn-tunnel.test.ts` |
+| 6 (low, cont.) | A profile with one peer up and one idle is idle, so "no handshake in the last 3 minutes" was false | The idle text says which peers are idle | `vpn-tunnel.test.ts` |
+| 9 (high) | With no round deadline, a round could hold `s.mu` for minutes: 3 + 5N s, up to 163–259 s at 32 profiles | A 15 s round budget covers the load, the probes and the phone count; profiles it didn't reach go first next round | `TestRoundBudgetBoundsTheLockAndResumes` |
+| 10 (med) | An overrun left a ticker event queued, so a back-to-back round could confirm evidence milliseconds after first seeing it | The wait starts after each round (a timer, not a ticker), and confirmation needs 10 s, which spans a WireGuard 5 s retry | `TestHealthConfirmationNeedsTimeForARetry` |
+| 11 (med) | Stale was decided against the browser clock | The server sets `tunnel.stale` with its own clock; the page shows the check time as a wall-clock time | `TestProbeFailureKeepsTheLastState`; `vpn-tunnel.test.ts` |
+| 12 (low) | The retry test slept instead of observing a busy attempt | A test hook signals the busy attempt before the lock is released | `TestWatchHealthRetriesWhileProfilesAreBusy` |
+
+The worst case for one round holding the profiles is now the 15 s budget, down from
+3 + 5N s.
+
+#### Mutation check of round 2 (2026-12-14)
+
+The tree diff was identical before and after the run.
+
+| Mutation | Result |
+|---|---|
+| confirm with no minimum interval | killed: --- FAIL: TestHealthConfirmationNeedsTimeForARetry |
+| no round budget check (pre-probe) | survived: redundant, so the check was removed |
+| rounds restart instead of resuming | killed: --- FAIL: TestRoundBudgetBoundsTheLockAndResumes |
+| no round budget | killed: --- FAIL: TestRoundBudgetBoundsTheLockAndResumes |
+| server never says stale | killed: --- FAIL: TestProbeFailureKeepsTheLastState |
+| busy counts as ran (no retry) | killed: --- FAIL: TestCheckHealthSkipsWhileProfilesAreBusy, TestWatchHealthRetriesWhileProfilesAreBusy |
+| stale from checked_at alone | killed: 2 web test(s) fail |
+| banner ignores newer handshake | killed: 1 web test(s) fail |
+| newer handshake without a checked peer (re-run so it type-checks) | killed: 1 web test fails |
+| idle text ignores answering peers | killed: 1 web test(s) fail |
+
+#### Re-runs after the fixes
+
+- **`test/vpnit`** on `7ace1a4` (round-1 fixes): **PASS** in 484 s, every subtest.

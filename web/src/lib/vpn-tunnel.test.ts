@@ -39,7 +39,16 @@ test('an interface that exists but never handshakes is not "Tunnel up"', () => {
     up: true,
     peers: [{ public_key: 'K', latest_handshake: minsAgo(14400), rx_bytes: 0, tx_bytes: 5400 }],
   };
-  const p = { ...profile({ state: 'down', reason: 'no_handshake', last_handshake: minsAgo(14400), checked_at: minsAgo(0) }), status };
+  const p = {
+    ...profile({
+      state: 'down',
+      reason: 'no_handshake',
+      last_handshake: minsAgo(14400),
+      checked_at: minsAgo(0),
+      peers: [{ public_key: 'K', state: 'down', last_handshake: minsAgo(14400) }],
+    }),
+    status,
+  };
   const v = tunnelView(p, now);
   assert.notEqual(v.label, 'Tunnel up');
   assert.match(v.label, /No handshake since/);
@@ -48,17 +57,40 @@ test('an interface that exists but never handshakes is not "Tunnel up"', () => {
 });
 
 test('a check that has stopped succeeding is said, not shown as the old state', () => {
-  const old = profile({ state: 'up', last_handshake: minsAgo(6), checked_at: minsAgo(5) });
+  const old = profile({ state: 'up', last_handshake: minsAgo(6), checked_at: minsAgo(5), stale: true });
   const v = tunnelView(old, now);
-  assert.match(v.label, /^Not checked since 5m ago/);
+  assert.match(v.label, /^Not checked since /);
   assert.equal(v.tone, 'warn');
   assert.match(v.hint, /"Tunnel up"/);
-  assert.match(tunnelBanner(old, now) ?? '', /hasn't been able to check this tunnel since .*\(5m ago\)/);
-  // Recent enough: the state stands.
-  assert.equal(tunnelView(profile({ state: 'up', checked_at: minsAgo(2) }), now).label, 'Tunnel up');
-  // An apply failure isn't re-checked, so it never goes stale.
-  const failed = profile({ state: 'down', reason: 'apply_failed', checked_at: minsAgo(60) });
-  assert.equal(tunnelView(failed, now).label, 'Tunnel not running');
+  assert.match(tunnelBanner(old, now) ?? '', /hasn't been able to check this tunnel since /);
+  // The server decides staleness, not the browser clock: an old-looking
+  // checked_at the server calls fresh stands.
+  assert.equal(tunnelView(profile({ state: 'up', checked_at: minsAgo(60) }), now).label, 'Tunnel up');
+});
+
+test('a handshake newer than the last check is not paired with "no handshake"', () => {
+  const status: VPNProfile['status'] = {
+    up: true,
+    peers: [{ public_key: 'K', latest_handshake: new Date(now - 2000).toISOString(), rx_bytes: 92, tx_bytes: 5400 }],
+  };
+  const tunnel = { state: 'down' as const, reason: 'no_handshake' as const, peers: [{ public_key: 'K', state: 'down' as const }] };
+  const p = { ...profile(tunnel), status };
+  assert.equal(tunnelView(p, now).label, 'New handshake; checking…');
+  assert.equal(tunnelBanner(p, now), null);
+  // Without the newer handshake it is down as before.
+  const before = { ...profile(tunnel), status: { ...status, peers: [{ ...status.peers[0], latest_handshake: undefined }] } };
+  assert.equal(tunnelView(before, now).label, 'No handshake yet');
+  assert.match(tunnelBanner(before, now) ?? '', /never had an answer/);
+  // not_running has no checked peers to compare with: it stays down.
+  const off = { ...profile({ state: 'down', reason: 'not_running' }), status };
+  assert.equal(tunnelView(off, now).label, 'Tunnel not running');
+});
+
+test('idle text says which peers are idle', () => {
+  const mixed = profile({ state: 'idle', peers: [{ public_key: 'A', state: 'up' }, { public_key: 'B', state: 'idle' }] });
+  assert.match(tunnelView(mixed, now).hint, /^Some peers are answering/);
+  const quiet = profile({ state: 'idle', peers: [{ public_key: 'A', state: 'idle' }] });
+  assert.match(tunnelView(quiet, now).hint, /^No handshake in the last 3 minutes/);
 });
 
 test('a peer word comes from the same check as its handshake', () => {

@@ -46,6 +46,12 @@ type Service struct {
 	// health is each enabled profile's tunnel health. Lock order: mu, then
 	// health's own lock; never the reverse.
 	health healthTracker
+	// healthResume is the profile a health round ran out of time before;
+	// the next round starts there. Guarded by mu.
+	healthResume string
+	// onHealthBusy, if set, is called when a round finds the profiles
+	// busy. For tests.
+	onHealthBusy func()
 }
 
 // Assignment is where a phone's traffic goes: its profile's routing table,
@@ -459,6 +465,9 @@ func (s *Service) info(ctx context.Context, p *profile) (ProfileInfo, error) {
 	if p.enabled {
 		info.Status = s.tunnels().status(ctx, p.slot)
 		h := s.health.get(p.id)
+		if h.CheckedAt != nil && h.Reason != ReasonApplyFailed && s.now().Sub(*h.CheckedAt) > StaleCheckAfter {
+			h.Stale = true
+		}
 		info.Tunnel = &h
 	}
 	return info, nil
@@ -578,10 +587,16 @@ const (
 
 func (s *Service) checkRound(ctx context.Context) roundResult {
 	if !s.mu.TryLock() {
+		if s.onHealthBusy != nil {
+			s.onHealthBusy()
+		}
 		return roundBusy
 	}
 	defer s.mu.Unlock()
-	lctx, cancel := context.WithTimeout(ctx, healthQueryTimeout)
+	// The round holds s.mu, so it gets a budget; requests wait behind it.
+	round, cancelRound := context.WithTimeout(ctx, healthRoundBudget)
+	defer cancelRound()
+	lctx, cancel := context.WithTimeout(round, healthQueryTimeout)
 	profiles, err := s.load(lctx, s.DB, "")
 	cancel()
 	if err != nil {
@@ -590,17 +605,25 @@ func (s *Service) checkRound(ctx context.Context) roundResult {
 		}
 		return roundFailed
 	}
+	profiles = resumeAt(profiles, s.healthResume)
+	s.healthResume = ""
 	t := s.tunnels()
 	for _, p := range profiles {
 		if !p.enabled || s.errs[p.slot] != nil {
 			continue // disabled, or apply_failed is already published
 		}
-		pctx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
+		pctx, cancel := context.WithTimeout(round, healthProbeTimeout)
 		res, err := t.probe(pctx, p.slot, p.cfg)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return roundFailed // shutting down: not a finding
+			}
+			if round.Err() != nil {
+				// The budget ran out (a probe started after it fails at
+				// once): this profile goes first next round.
+				s.healthResume = p.id
+				break
 			}
 			if s.health.probeFailed(p.id) {
 				// err never carries command output (see errProbe).
@@ -609,10 +632,21 @@ func (s *Service) checkRound(ctx context.Context) roundResult {
 			continue
 		}
 		if tr, ok := s.health.observe(p.id, res, s.now(), s.staleAfter()); ok {
-			s.logTransition(ctx, p, tr, true)
+			s.logTransition(round, p, tr, true)
 		}
 	}
 	return roundRan
+}
+
+// resumeAt rotates profiles so the one with id comes first; unchanged if
+// id is empty or gone.
+func resumeAt(profiles []*profile, id string) []*profile {
+	for i, p := range profiles {
+		if p.id == id && i > 0 {
+			return append(append([]*profile{}, profiles[i:]...), profiles[:i]...)
+		}
+	}
+	return profiles
 }
 
 // WatchHealth runs a health round now and then every interval until ctx
@@ -621,14 +655,16 @@ func (s *Service) WatchHealth(ctx context.Context, every time.Duration) <-chan s
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		tick := time.NewTicker(every)
-		defer tick.Stop()
 		for {
 			s.watchRound(ctx)
+			// The wait starts after the round, so an overrun can't queue a
+			// catch-up round right behind it.
+			wait := time.NewTimer(every)
 			select {
 			case <-ctx.Done():
+				wait.Stop()
 				return
-			case <-tick.C:
+			case <-wait.C:
 			}
 		}
 	}()

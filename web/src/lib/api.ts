@@ -737,6 +737,8 @@ export interface TunnelHealth {
   down_since?: string;
   // Last successful check.
   checked_at?: string;
+  // Checks have stopped succeeding (decided by the server's clock).
+  stale?: boolean;
   peers: { public_key: string; state: TunnelState; last_handshake?: string }[];
 }
 

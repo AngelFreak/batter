@@ -44,6 +44,13 @@ const (
 	// handshakeMargin covers `wg show dump` truncating handshake times to
 	// whole seconds.
 	handshakeMargin = time.Second
+	// StaleCheckAfter is how old the last successful check may be before
+	// the state is reported stale: several missed 30 s rounds.
+	StaleCheckAfter = 3 * time.Minute
+	// confirmAfter is the least time between first seeing a sessionless
+	// send and confirming it: WireGuard retries an unanswered initiation
+	// every 5 s, so this spans at least one retry.
+	confirmAfter = 10 * time.Second
 	// healthQueryTimeout bounds each database query a health round makes
 	// (loading the profiles, counting a profile's phones for a log line).
 	healthQueryTimeout = 3 * time.Second
@@ -54,9 +61,14 @@ const (
 	healthRetryJitter = time.Second
 )
 
-// healthProbeTimeout bounds one profile's probe, so a hanging command
-// costs that profile's check only. A variable for tests.
-var healthProbeTimeout = 5 * time.Second
+var (
+	// healthProbeTimeout bounds one profile's probe, so a hanging command
+	// costs that profile's check only.
+	healthProbeTimeout = 5 * time.Second
+	// healthRoundBudget bounds how long one round holds the profiles.
+	// Profiles it didn't reach go first next round.
+	healthRoundBudget = 15 * time.Second
+)
 
 // TunnelHealth is a profile's tunnel state for admins.
 type TunnelHealth struct {
@@ -68,8 +80,12 @@ type TunnelHealth struct {
 	// DownSince is when the current outage (down or degraded) began.
 	DownSince *time.Time `json:"down_since,omitempty"`
 	// CheckedAt is the last successful check.
-	CheckedAt *time.Time   `json:"checked_at,omitempty"`
-	Peers     []PeerHealth `json:"peers"`
+	CheckedAt *time.Time `json:"checked_at,omitempty"`
+	// Stale says checks have stopped succeeding: CheckedAt is older than
+	// StaleCheckAfter by the server's clock, so the state may be out of
+	// date. Not set for apply_failed, which is never re-checked.
+	Stale bool         `json:"stale,omitempty"`
+	Peers []PeerHealth `json:"peers"`
 }
 
 // PeerHealth is one peer's tunnel state.
@@ -233,10 +249,10 @@ func (pt *peerTrack) observe(sm peerSample, upAt, now time.Time, stale time.Dura
 		return TunnelConnecting
 	}
 	switch {
-	case !pt.evidence.IsZero() && pt.evidence.Before(now):
+	case !pt.evidence.IsZero() && now.Sub(pt.evidence) >= confirmAfter:
 		return TunnelDown // tried at an earlier probe, still no handshake
 	case !pt.evidence.IsZero():
-		return TunnelConnecting // tried just now; the next probe tells
+		return TunnelConnecting // tried just now; a later probe tells
 	default:
 		return TunnelIdle
 	}

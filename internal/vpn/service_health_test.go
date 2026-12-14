@@ -316,6 +316,13 @@ func TestProbeFailureKeepsTheLastState(t *testing.T) {
 	if n := e.logs.count("tunnel health check failed"); n != 1 {
 		t.Errorf("%d probe-failure warnings, want 1:\n%s", n, e.logs)
 	}
+	if got.Stale {
+		t.Errorf("stale after 60 s: %+v", got)
+	}
+	e.clock.set(1250 + int(StaleCheckAfter/time.Second) + 1)
+	if got := e.tunnel(t, p.ID); !got.Stale || got.State != TunnelDown {
+		t.Errorf("last check over %v ago: %+v, want down and stale", StaleCheckAfter, got)
+	}
 	if strings.Contains(e.logs.String(), testPriv) {
 		t.Fatal("a key reached the log")
 	}
@@ -342,9 +349,21 @@ func TestWatchHealthRetriesWhileProfilesAreBusy(t *testing.T) {
 	}
 	e.serve(-1, 0)
 	e.sys.reset()
+	busy := make(chan struct{}, 1)
+	e.svc.onHealthBusy = func() {
+		select {
+		case busy <- struct{}{}:
+		default:
+		}
+	}
 	e.svc.mu.Lock()
 	done := e.svc.WatchHealth(ctx, time.Hour)
-	time.Sleep(600 * time.Millisecond) // the first attempts find it busy
+	select {
+	case <-busy: // the first attempt found it busy
+	case <-time.After(10 * time.Second):
+		e.svc.mu.Unlock()
+		t.Fatal("the watcher never tried")
+	}
 	e.svc.mu.Unlock()
 	deadline := time.Now().Add(10 * time.Second)
 	for !e.sys.has("wg show wg0 dump") {
@@ -372,9 +391,7 @@ func TestHangingProbeCostsOnlyItsProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.serve(-1, 0)
-	e.sys.mu.Lock()
-	e.sys.hang = "wg show wg0 dump"
-	e.sys.mu.Unlock()
+	e.sys.hangOn("wg show wg0 dump")
 	ran := make(chan bool, 1)
 	go func() { ran <- e.svc.CheckHealth(ctx) }()
 	select {
@@ -385,9 +402,7 @@ func TestHangingProbeCostsOnlyItsProfile(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("a hanging probe held the round")
 	}
-	e.sys.mu.Lock()
-	e.sys.hang = "" // reading a profile shows live wg status too
-	e.sys.mu.Unlock()
+	e.sys.hangOn() // reading a profile shows live wg status too
 	if got := e.tunnel(t, p2.ID); got.State == TunnelUnknown || got.CheckedAt == nil {
 		t.Errorf("profile after the hanging one: %+v, want checked", got)
 	}
@@ -396,6 +411,44 @@ func TestHangingProbeCostsOnlyItsProfile(t *testing.T) {
 	}
 	if n := e.logs.count("tunnel health check failed"); n != 1 {
 		t.Errorf("%d probe-failure warnings, want 1:\n%s", n, e.logs)
+	}
+}
+
+func TestRoundBudgetBoundsTheLockAndResumes(t *testing.T) {
+	oldProbe, oldBudget := healthProbeTimeout, healthRoundBudget
+	healthProbeTimeout, healthRoundBudget = 200*time.Millisecond, 300*time.Millisecond
+	defer func() { healthProbeTimeout, healthRoundBudget = oldProbe, oldBudget }()
+	e := newHealthEnv(t, &fakeSystem{})
+	ctx := context.Background()
+	var ids []string
+	for _, name := range []string{"PL1", "PL2", "PL3"} {
+		p, err := e.svc.Create(ctx, name, sample, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, p.ID)
+	}
+	e.serve(-1, 0)
+	hangs := []string{"wg show wg0 dump", "wg show wg1 dump"}
+	checked := func(id string) bool {
+		e.sys.hangOn() // reading a profile shows live wg status too
+		return e.tunnel(t, id).CheckedAt != nil
+	}
+	// wg0 and wg1 hang: the round spends its budget on them and stops.
+	e.sys.hangOn(hangs...)
+	start := time.Now()
+	e.svc.CheckHealth(ctx)
+	if held := time.Since(start); held > 2*time.Second {
+		t.Errorf("round held the profiles %v with a %v budget", held, healthRoundBudget)
+	}
+	if checked(ids[2]) {
+		t.Fatal("PL3 checked in the first round; the test needs the budget to run out first")
+	}
+	// The next round starts where the last stopped, so PL3 is reached.
+	e.sys.hangOn(hangs...)
+	e.svc.CheckHealth(ctx)
+	if !checked(ids[2]) {
+		t.Error("PL3 never checked: a round that runs out of time must resume, not restart")
 	}
 }
 

@@ -522,6 +522,7 @@ The founder said on 2026-12-14 to go ahead once Codex approves.
 ### Code review: 2026-12-14
 
 **Codex: APPROVE WITH CHANGES** on the built diff, with eight findings: one high,
-four medium, three low. All eight were fixed and re-reviewed; see the progress notes
+four medium, three low. All eight were fixed. Round 2 resolved six, partly reopened two, and raised four
+more (one high: lock occupancy); all were fixed. See the progress notes
 (`plans/progress/2026-12-14-vpn-tunnel-health.md`, "Code review"). Finding 3 withdrew
 the mixed-peer deviation, so the plan's rule that up means every peer is up stands.

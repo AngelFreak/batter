@@ -131,6 +131,11 @@ WireGuard, two throwaway WireGuard servers.
 | Disable and delete end the outage | `TestDisableAndDeleteEndTheOutage` | DB |
 | A failed probe keeps the last state; one warning per streak | `TestProbeFailureKeepsTheLastState` | DB |
 | The watcher skips while an apply holds the profiles, stops on cancel, and is race-free | `TestCheckHealthSkipsWhileProfilesAreBusy`, `TestWatchHealthStopsWhenCancelled`, `TestHealthIsRaceFree` (`go test -race`) | DB |
+| A busy round retries shortly instead of waiting a period | `TestWatchHealthRetriesWhileProfilesAreBusy` (synchronised on an observed busy attempt) | DB |
+| A hanging probe costs only its profile; a round holds the profiles at most its budget and resumes where it stopped | `TestHangingProbeCostsOnlyItsProfile`, `TestRoundBudgetBoundsTheLockAndResumes` | DB |
+| Attempts are confirmed only after time for a WireGuard retry (10 s) | `TestHealthConfirmationNeedsTimeForARetry` | unit |
+| A quiet peer after a re-apply doesn't end an outage; a counter reset clears evidence | `TestHealthQuietPeerAfterReapplyDoesNotEndAnOutage`, `TestHealthCounterResetClearsEvidence` | unit |
+| The server marks health stale once checks stop succeeding for 3 minutes | `TestProbeFailureKeepsTheLastState` | DB |
 | `vpn_down` on `/devices` and `/devices/:serial`, only for phones on the down profile; RBAC unchanged; names carry no health | `TestDevicesFlagPhonesOnADeadTunnel` (real router) | DB + adb |
 | Real kernel WireGuard: a stopped server is reported down once (interface still UP, tx rising), the other profile stays up, and it recovers without a re-apply | `test/vpnit` "tunnel health: …" subtests | docker |
 
@@ -140,11 +145,12 @@ WireGuard, two throwaway WireGuard servers.
 |---|---|---|
 | VPN page header chip per state; never "Tunnel up" without a handshake | `vpn-tunnel.test.ts` (every state; the prod case of an UP interface with a 10-day-old handshake) | unit |
 | VPN page banner: phones, since when, what to do; none for apply_failed | `vpn-tunnel.test.ts` | unit |
+| Stale health says "Not checked since", decided by the server's clock; a handshake newer than the check reads "checking", never beside "no handshake"; texts claim only what was observed | `vpn-tunnel.test.ts` | unit |
 | "No internet: VPN down" chip, independent of device status | `device-status.test.ts` (streaming and disconnected phones) | unit |
 | Dashboard Attention includes vpn_down; streaming count unchanged | `dashboard-filter.test.ts` | unit |
 | The VPN page, device card, Attention filter and viewer in a browser | See the progress notes for screenshots and the rig used | Chrome |
 
-Mutation-checked 2026-12-14: 25 mutations of the production code, plus 9 of the
+Mutation-checked 2026-12-14: 25 mutations of the production code, plus 18 of the
 code-review fixes, listed with their results in the progress notes. Every one fails
 at least one row above.
 

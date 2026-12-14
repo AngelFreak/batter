@@ -234,6 +234,18 @@ func TestHealthCounterResetIsABaselineNotEvidence(t *testing.T) {
 	s.want(1260, TunnelIdle, peerAt("A", 1000, 100))
 }
 
+func TestHealthConfirmationNeedsTimeForARetry(t *testing.T) {
+	// Two probes a moment apart (a round right after a slow one) must not
+	// confirm: the handshake's answer may still be on its way.
+	s := newScript(t)
+	s.want(1000, TunnelUp, peerAt("A", 1000, 1000))
+	s.want(1190, TunnelIdle, peerAt("A", 1000, 1000))
+	s.want(1220, TunnelConnecting, peerAt("A", 1000, 1148))
+	s.want(1221, TunnelConnecting, peerAt("A", 1000, 1148))
+	s.want(1229, TunnelConnecting, peerAt("A", 1000, 1296))
+	s.want(1230, TunnelDown, peerAt("A", 1000, 1296))
+}
+
 func TestHealthCounterResetClearsEvidence(t *testing.T) {
 	// Confirmed down, then the counter goes back (interface recreated) and
 	// stays flat: the old evidence no longer applies.

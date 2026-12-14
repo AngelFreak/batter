@@ -10,15 +10,39 @@ import type { TunnelHealth, VPNProfile } from './api';
 // the state.
 type Profile = Pick<VPNProfile, 'enabled' | 'devices' | 'tunnel' | 'apply_error' | 'status'>;
 
-/** Checks run every 30 s; a last check older than this means they're failing. */
-export const STALE_CHECK_MS = 3 * 60_000;
-
-/** The last successful check, when it is too old to trust; otherwise null. */
-export function staleSince(p: Profile, now: number): string | null {
+/**
+ * The last successful check, when the server says checks have stopped
+ * succeeding; otherwise null. The server decides, so a browser clock that is
+ * off can't make a fresh check look stale or an old one fresh.
+ */
+export function staleSince(p: Profile): string | null {
   const t = p.tunnel;
-  // An apply failure isn't re-checked: it stands until the next apply.
-  if (!p.enabled || !t?.checked_at || t.reason === 'apply_failed') return null;
-  return now - Date.parse(t.checked_at) > STALE_CHECK_MS ? t.checked_at : null;
+  if (!p.enabled || !t?.stale || !t.checked_at) return null;
+  return t.checked_at;
+}
+
+/** A server time as a wall-clock time (a date if not today), with no browser-clock arithmetic. */
+function clock(iso: string, now: number): string {
+  const d = new Date(iso);
+  return d.toDateString() === new Date(now).toDateString()
+    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleString();
+}
+
+/**
+ * Whether a peer's live handshake (read with the page) is newer than the
+ * last check saw: the check's state may be about to change.
+ */
+export function newerHandshake(p: Profile): boolean {
+  const t = p.tunnel;
+  if (!t || !p.status) return false;
+  return p.status.peers.some((live) => {
+    const checked = t.peers.find((h) => h.public_key === live.public_key);
+    // No checked peer (e.g. not_running): nothing to compare with.
+    if (!live.latest_handshake || !checked) return false;
+    const seen = checked.last_handshake ? Date.parse(checked.last_handshake) : 0;
+    return Date.parse(live.latest_handshake) > seen + 1000;
+  });
 }
 
 /** "3m ago", "2h ago", or a date for anything older than a day. */
@@ -41,15 +65,18 @@ export function tunnelView(p: Profile, now: number): StatusView {
   // The page says "Its phones have no internet" beside it already.
   if (!p.enabled) return v('Off', 'muted', 'ring', 'off');
   const current = stateView(p.tunnel, now, v);
-  const stale = staleSince(p, now);
+  const stale = staleSince(p);
   if (stale) {
     return v(
-      `Not checked since ${ago(stale, now)}`,
+      `Not checked since ${clock(stale, now)}`,
       'warn',
       'triangle',
       'stale',
       `Batter couldn't check this tunnel since then; it last read "${current.label}".`,
     );
+  }
+  if ((p.tunnel?.state === 'down' || p.tunnel?.state === 'degraded') && newerHandshake(p)) {
+    return v('New handshake; checking…', 'muted', 'ring', 'confirming', 'A handshake came in after the last check; the next check, within 30 seconds, confirms it.');
   }
   return current;
 }
@@ -65,7 +92,9 @@ function stateView(
     case 'connecting':
       return v('Connecting…', 'muted', 'ring', 'connecting', 'Waiting for the VPN server to answer a handshake.');
     case 'idle':
-      return v('Tunnel idle', 'idle', 'ring', 'idle', 'No handshake in the last 3 minutes, and no unanswered attempt seen. The next packet a phone sends starts one.');
+      return t.peers.some((peer) => peer.state === 'up')
+        ? v('Tunnel idle', 'idle', 'ring', 'idle', 'Some peers are answering; the others have had no handshake in the last 3 minutes and no unanswered attempt seen.')
+        : v('Tunnel idle', 'idle', 'ring', 'idle', 'No handshake in the last 3 minutes, and no unanswered attempt seen. The next packet a phone sends starts one.');
     case 'degraded':
       return v('Partly down', 'warn', 'triangle', 'degraded', "Some of its peers aren't answering.");
     case 'down':
@@ -91,10 +120,12 @@ function phones(n: number): string {
 export function tunnelBanner(p: Profile, now: number): string | null {
   const t = p.tunnel;
   if (!p.enabled || !t || p.apply_error) return null;
-  const stale = staleSince(p, now);
+  const stale = staleSince(p);
   if (stale) {
-    return `Batter hasn't been able to check this tunnel since ${new Date(stale).toLocaleString()} (${ago(stale, now)}), so its state may be out of date. The server log says why.`;
+    return `Batter hasn't been able to check this tunnel since ${clock(stale, now)}, so its state may be out of date. The server log says why.`;
   }
+  // A handshake newer than the check: the header says it's being checked.
+  if (newerHandshake(p)) return null;
   if (t.state === 'degraded') {
     return "Some of this profile's peers aren't answering, so its phones may lose part of their traffic.";
   }
