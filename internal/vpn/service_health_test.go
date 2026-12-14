@@ -219,6 +219,11 @@ func TestApplyFailureIsDownBeforeAnyCheck(t *testing.T) {
 			if !strings.Contains(e.logs.String(), "tunnel down: not applied") {
 				t.Errorf("no warning:\n%s", e.logs)
 			}
+			// The apply path runs no extra query: its context belongs to
+			// the profiles still to apply.
+			if strings.Contains(e.logs.String(), "phones=") {
+				t.Errorf("apply-failure warning counted phones:\n%s", e.logs)
+			}
 			// A probe doesn't paper over it.
 			e.round(t, 1000, 1000, 1000)
 			if got := e.tunnel(t, p.ID); got.Reason != ReasonApplyFailed {
@@ -323,6 +328,74 @@ func TestCheckHealthSkipsWhileProfilesAreBusy(t *testing.T) {
 	e.svc.mu.Unlock()
 	if !skipped {
 		t.Error("CheckHealth ran while s.mu was held")
+	}
+}
+
+func TestWatchHealthRetriesWhileProfilesAreBusy(t *testing.T) {
+	// A request holding the profiles when the round starts must not cost
+	// the round: the watcher retries shortly instead of waiting a period.
+	e := newHealthEnv(t, &fakeSystem{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := e.svc.Create(ctx, "PL1", sample, true); err != nil {
+		t.Fatal(err)
+	}
+	e.serve(-1, 0)
+	e.sys.reset()
+	e.svc.mu.Lock()
+	done := e.svc.WatchHealth(ctx, time.Hour)
+	time.Sleep(600 * time.Millisecond) // the first attempts find it busy
+	e.svc.mu.Unlock()
+	deadline := time.Now().Add(10 * time.Second)
+	for !e.sys.has("wg show wg0 dump") {
+		if time.Now().After(deadline) {
+			t.Fatal("no health check ran after the profiles were free")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	<-done
+}
+
+func TestHangingProbeCostsOnlyItsProfile(t *testing.T) {
+	old := healthProbeTimeout
+	healthProbeTimeout = 200 * time.Millisecond
+	defer func() { healthProbeTimeout = old }()
+	e := newHealthEnv(t, &fakeSystem{})
+	ctx := context.Background()
+	p1, err := e.svc.Create(ctx, "PL1", sample, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := e.svc.Create(ctx, "PL2", sample, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.serve(-1, 0)
+	e.sys.mu.Lock()
+	e.sys.hang = "wg show wg0 dump"
+	e.sys.mu.Unlock()
+	ran := make(chan bool, 1)
+	go func() { ran <- e.svc.CheckHealth(ctx) }()
+	select {
+	case ok := <-ran:
+		if !ok {
+			t.Fatal("round with a hanging probe didn't run")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a hanging probe held the round")
+	}
+	e.sys.mu.Lock()
+	e.sys.hang = "" // reading a profile shows live wg status too
+	e.sys.mu.Unlock()
+	if got := e.tunnel(t, p2.ID); got.State == TunnelUnknown || got.CheckedAt == nil {
+		t.Errorf("profile after the hanging one: %+v, want checked", got)
+	}
+	if got := e.tunnel(t, p1.ID); got.State != TunnelUnknown {
+		t.Errorf("hanging profile: %q, want its last state (unknown)", got.State)
+	}
+	if n := e.logs.count("tunnel health check failed"); n != 1 {
+		t.Errorf("%d probe-failure warnings, want 1:\n%s", n, e.logs)
 	}
 }
 

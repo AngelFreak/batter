@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ago, tunnelBanner, tunnelView } from './vpn-tunnel';
-import type { TunnelHealth } from './api';
+import { ago, peerLabel, tunnelBanner, tunnelView } from './vpn-tunnel';
+import type { TunnelHealth, VPNProfile } from './api';
 
 const now = Date.parse('2026-12-14T12:00:00Z');
 const minsAgo = (m: number) => new Date(now - m * 60_000).toISOString();
@@ -35,9 +35,48 @@ test('every tunnel state has a label; only a real handshake reads as up', () => 
 
 test('an interface that exists but never handshakes is not "Tunnel up"', () => {
   // The prod outage: status.up was true for 10 days. Only tunnel.state counts.
-  const v = tunnelView({ ...profile({ state: 'down', reason: 'no_handshake', last_handshake: minsAgo(14400) }) }, now);
+  const status: VPNProfile['status'] = {
+    up: true,
+    peers: [{ public_key: 'K', latest_handshake: minsAgo(14400), rx_bytes: 0, tx_bytes: 5400 }],
+  };
+  const p = { ...profile({ state: 'down', reason: 'no_handshake', last_handshake: minsAgo(14400), checked_at: minsAgo(0) }), status };
+  const v = tunnelView(p, now);
   assert.notEqual(v.label, 'Tunnel up');
   assert.match(v.label, /No handshake since/);
+  assert.equal(v.tone, 'warn');
+  assert.ok(tunnelBanner(p, now));
+});
+
+test('a check that has stopped succeeding is said, not shown as the old state', () => {
+  const old = profile({ state: 'up', last_handshake: minsAgo(6), checked_at: minsAgo(5) });
+  const v = tunnelView(old, now);
+  assert.match(v.label, /^Not checked since 5m ago/);
+  assert.equal(v.tone, 'warn');
+  assert.match(v.hint, /"Tunnel up"/);
+  assert.match(tunnelBanner(old, now) ?? '', /hasn't been able to check this tunnel since .*\(5m ago\)/);
+  // Recent enough: the state stands.
+  assert.equal(tunnelView(profile({ state: 'up', checked_at: minsAgo(2) }), now).label, 'Tunnel up');
+  // An apply failure isn't re-checked, so it never goes stale.
+  const failed = profile({ state: 'down', reason: 'apply_failed', checked_at: minsAgo(60) });
+  assert.equal(tunnelView(failed, now).label, 'Tunnel not running');
+});
+
+test('a peer word comes from the same check as its handshake', () => {
+  const down = { public_key: 'K', state: 'down' as const, last_handshake: minsAgo(600) };
+  assert.deepEqual(peerLabel(down, minsAgo(600), false), { text: 'not answering', warn: true });
+  // A handshake newer than the check: not "2s ago · not answering".
+  assert.deepEqual(peerLabel(down, new Date(now - 2000).toISOString(), false), { text: 'new handshake; checking', warn: false });
+  assert.deepEqual(peerLabel({ public_key: 'K', state: 'down' }, new Date(now - 2000).toISOString(), false)?.text, 'new handshake; checking');
+  assert.deepEqual(peerLabel({ public_key: 'K', state: 'up', last_handshake: minsAgo(1) }, minsAgo(1), false), { text: 'answering', warn: false });
+  assert.equal(peerLabel(down, minsAgo(600), true), null, 'stale: no word');
+  assert.equal(peerLabel(undefined, minsAgo(1), false), null);
+});
+
+test('state texts claim only what was observed', () => {
+  const idle = tunnelView(profile({ state: 'idle' }), now);
+  assert.doesNotMatch(idle.hint, /nothing has tried/);
+  const b = tunnelBanner(profile({ state: 'down', reason: 'no_handshake' }), now) ?? '';
+  assert.doesNotMatch(b, /keeps trying/);
 });
 
 test('the down banner says how many phones, since when, and what to do', () => {

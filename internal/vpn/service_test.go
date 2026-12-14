@@ -30,13 +30,21 @@ type fakeSystem struct {
 	log   []string
 	stdin map[string]string
 	fail  string // commands containing this fail
+	hang  string // commands containing this block until their context ends
 	dump  string // `wg show <iface> dump` output
 }
 
-func (f *fakeSystem) run(_ context.Context, stdin, name string, args ...string) ([]byte, error) {
+func (f *fakeSystem) run(ctx context.Context, stdin, name string, args ...string) ([]byte, error) {
+	cmd := name + " " + strings.Join(args, " ")
+	f.mu.Lock()
+	hang := f.hang
+	f.mu.Unlock()
+	if hang != "" && strings.Contains(cmd, hang) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	cmd := name + " " + strings.Join(args, " ")
 	f.log = append(f.log, cmd)
 	if stdin != "" {
 		if f.stdin == nil {

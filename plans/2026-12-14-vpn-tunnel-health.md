@@ -1,7 +1,7 @@
 # Plan: say when a VPN profile's tunnel is dead
 
 **Date:** 2026-12-14 · **Branch:** `feature/vpn-tunnel-health` (worktree, from `main` @ 38f575e)
-**Status:** approved by Codex (round 4); building
+**Status:** approved by Codex (round 4); built; code review fixes in
 
 **Roles:** Orchestrator, Tech Architect, Coder: Claude Opus 5.5. Reviewer (plan and
 code): Codex (OpenAI, different vendor); GLM was asked but blocked. See [Review](#review). Founder: approves the
@@ -518,3 +518,10 @@ No new dependencies. No migration.
 rounds. GLM, the other reviewer asked for, did not review: its account had
 insufficient balance. Transcripts are in `plans/reviews/2026-12-14-vpn-tunnel-health-*.md`.
 The founder said on 2026-12-14 to go ahead once Codex approves.
+
+### Code review: 2026-12-14
+
+**Codex: APPROVE WITH CHANGES** on the built diff, with eight findings: one high,
+four medium, three low. All eight were fixed and re-reviewed; see the progress notes
+(`plans/progress/2026-12-14-vpn-tunnel-health.md`, "Code review"). Finding 3 withdrew
+the mixed-peer deviation, so the plan's rule that up means every peer is up stands.

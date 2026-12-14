@@ -234,6 +234,43 @@ func TestHealthCounterResetIsABaselineNotEvidence(t *testing.T) {
 	s.want(1260, TunnelIdle, peerAt("A", 1000, 100))
 }
 
+func TestHealthCounterResetClearsEvidence(t *testing.T) {
+	// Confirmed down, then the counter goes back (interface recreated) and
+	// stays flat: the old evidence no longer applies.
+	s := newScript(t)
+	s.want(1000, TunnelUp, peerAt("A", 1000, 1000))
+	s.want(1190, TunnelIdle, peerAt("A", 1000, 1000))
+	s.want(1220, TunnelConnecting, peerAt("A", 1000, 1148))
+	s.want(1250, TunnelDown, peerAt("A", 1000, 1296))
+	s.want(1280, TunnelIdle, peerAt("A", 1000, 100))
+	s.want(1310, TunnelIdle, peerAt("A", 1000, 100))
+}
+
+func TestHealthQuietPeerAfterReapplyDoesNotEndAnOutage(t *testing.T) {
+	// A is dead, B answers: degraded. After a re-apply, B handshakes again
+	// and A is merely quiet (no handshake, nothing sent). That is no proof A
+	// recovered, so the outage stays open and nothing says "back up".
+	s, h := downAt(t, []string{"A", "B"}, map[string]bool{"A": true})
+	if h.State != TunnelDegraded {
+		t.Fatalf("before re-apply: %q, want degraded", h.State)
+	}
+	s.h.reset("p", at(1300))
+	s.want(1300, TunnelConnecting, peerAt("A", -1, 0), peerAt("B", 1300, 148))
+	h = s.probe(1490, peerAt("A", -1, 0), peerAt("B", 1485, 600))
+	if h.State == TunnelUp || h.DownSince == nil {
+		t.Errorf("one quiet peer after re-apply: %q, down_since %v; want not up, outage open", h.State, h.DownSince)
+	}
+	for _, tr := range s.transitions {
+		if tr.downFor > 0 {
+			t.Errorf("outage ended (%v) without the quiet peer answering", tr.downFor)
+		}
+	}
+	h = s.probe(1520, peerAt("A", 1515, 148), peerAt("B", 1485, 748))
+	if h.State != TunnelUp || h.DownSince != nil {
+		t.Errorf("both peers answering: %q, down_since %v; want up, closed", h.State, h.DownSince)
+	}
+}
+
 func TestHealthPeersKeepSeparateBaselines(t *testing.T) {
 	// B's growth must not count as A's, nor A's flat counter hide B's.
 	s := newScript(t)

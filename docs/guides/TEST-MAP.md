@@ -144,6 +144,7 @@ WireGuard, two throwaway WireGuard servers.
 | Dashboard Attention includes vpn_down; streaming count unchanged | `dashboard-filter.test.ts` | unit |
 | The VPN page, device card, Attention filter and viewer in a browser | See the progress notes for screenshots and the rig used | Chrome |
 
-Mutation-checked 2026-12-14: 25 mutations of the production code, listed with
-their results in the progress notes. Every one fails at least one row above.
+Mutation-checked 2026-12-14: 25 mutations of the production code, plus 9 of the
+code-review fixes, listed with their results in the progress notes. Every one fails
+at least one row above.
 

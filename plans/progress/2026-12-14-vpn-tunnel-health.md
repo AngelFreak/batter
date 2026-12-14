@@ -24,14 +24,20 @@ Plan: `plans/2026-12-14-vpn-tunnel-health.md`. Branch `feature/vpn-tunnel-health
 
 ### Deviations from the plan
 
-- **Mixed peer states.** The plan said "up: every peer is up". A profile with one
-  peer up and another idle, and none down or connecting, now reads **up**, not
-  idle. An unused peer shouldn't make a working tunnel look idle. Down and
-  degraded are unchanged.
+- **Mixed peer states: deviation withdrawn.** The first build read a profile with
+  one peer up and one idle as up. Codex's code review (finding 3) showed that this
+  could end an outage falsely: after a re-apply, a dead peer that is merely quiet
+  would close it. The plan's rule is back: up means every peer is up.
 - **Apply failures log twice.** An apply failure also logs the
   "tunnel down: not applied" WARN, as a transition into down. The plan's logging
   table only named the no-handshake message. The apply ERROR line is still there
   too, so an apply failure produces two lines.
+- **Admin page additions** (from the code review, findings 5 and 6):
+  - "Not checked since X" when the last successful check is over 3 minutes old;
+    apply failures are exempt, since they are never re-checked;
+  - a peer's handshake shown with "new handshake; checking" when it is newer than
+    the last check;
+  - the idle and down texts now claim only what Batter observed.
 - **Lint.** `npm run lint` can't run: the repo has no ESLint config, so `next lint`
   stops at its interactive setup prompt. This was already the case. Style is
   checked by `palette-guard.test.ts`, which runs in `npm test`.
@@ -142,3 +148,48 @@ Seen, with screenshots in `2026-12-14-vpn-tunnel-health/`:
 **Fixed after the first walk:** the Off chip's screen-reader hint repeated the
 "Its phones have no internet" text beside it, so the hint was removed. The image
 was rebuilt and the stack walked again; the screenshots are from the second walk.
+
+## Code review (Codex, 2026-12-14)
+
+Codex reviewed the code diff `38f575e..c09a7b1` against the plan. Its verdict was
+**APPROVE WITH CHANGES** with eight findings; the transcript is in
+`plans/reviews/2026-12-14-vpn-tunnel-health-codex-code-r1.md`. It found no lock-order
+inversion, no RBAC regression, no key disclosure, and no change to the routing or
+kill-switch commands. All eight are fixed:
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| 1 (high) | A request holding the profiles on the same period could make every 30 s `TryLock` fail and freeze detection | A watcher round retries up to 10 times after 0.25–1.25 s random waits | `TestWatchHealthRetriesWhileProfilesAreBusy` |
+| 2 (med) | A 20 s round timeout was treated as shutdown, so one hanging command stopped the remaining profiles' checks | Each probe gets its own 5 s timeout, and the profile load and phone count get 3 s each; only the watcher's own context ends a round. A timed-out probe is a probe failure, warned once per streak | `TestHangingProbeCostsOnlyItsProfile` |
+| 3 (med) | The mixed-peer deviation could end an outage falsely after a re-apply | The plan's rule is back: up means every peer is up | `TestHealthQuietPeerAfterReapplyDoesNotEndAnOutage` |
+| 4 (med) | The phone count query ran under `s.mu` on the apply path's context, and a failed count logged `phones=0` | No count on the apply path; elsewhere it has its own 3 s timeout and is omitted when it fails | `TestApplyFailureIsDownBeforeAnyCheck` (no `phones=`) |
+| 5 (med) | The page ignored `checked_at`, so a cached "Tunnel up" could stay green; a live handshake could sit beside an older "not answering" | "Not checked since X" after 3 minutes; "new handshake; checking" | `vpn-tunnel.test.ts` (stale, peer word) |
+| 6 (low) | The idle hint and down banner claimed more than was observed | Reworded | `vpn-tunnel.test.ts` (texts) |
+| 7 (low) | The prod-outage web test never set `status.up: true` | It now does, and asserts the warning | `vpn-tunnel.test.ts` |
+| 8 (low) | The counter-reset test started without evidence | A new test confirms down first, then resets the counter | `TestHealthCounterResetClearsEvidence` |
+
+Codex also noted that `make test-lan` was missing from these notes. It has now run:
+
+- **`test/lanit`** (2026-12-14, runcho, the image before the review fixes): **PASS**
+  in 447 s, all 18 subtests, including "a tunnel going down blocks only its phones"
+  and "wiped routing blocks instead of leaking". Routing and the kill switch are
+  unchanged by this work.
+
+### Mutation check of the fixes (2026-12-14)
+
+Each mutation was applied to a backup-protected file, tested, and restored; the
+working tree diff was the same before and after the run. **All 9 were killed.** The
+per-probe timeout mutation first failed to build, so it was re-run as a version
+that compiles (`WithCancel` instead of `WithTimeout`), and a test killed that too.
+
+| Mutation | Result |
+|---|---|
+| any peer up is up (old rule) | killed: --- FAIL: TestHealthQuietPeerAfterReapplyDoesNotEndAnOutage |
+| no retry while busy | killed: --- FAIL: TestWatchHealthRetriesWhileProfilesAreBusy |
+| apply failure counts phones | killed: --- FAIL: TestApplyFailureIsDownBeforeAnyCheck |
+| counter reset keeps evidence | killed: --- FAIL: TestHealthCounterResetClearsEvidence |
+| stale checks never shown | killed: 1 web test fails |
+| apply_failed goes stale | killed: 1 web test fails |
+| peer word ignores newer handshake | killed: 1 web test fails |
+| peer word shown when stale | killed: 1 web test fails |
+| no per-probe timeout (WithCancel; re-run) | killed: TestHangingProbeCostsOnlyItsProfile: a hanging probe held the round |

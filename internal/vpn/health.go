@@ -44,9 +44,19 @@ const (
 	// handshakeMargin covers `wg show dump` truncating handshake times to
 	// whole seconds.
 	handshakeMargin = time.Second
-	// healthRoundTimeout bounds one CheckHealth round.
-	healthRoundTimeout = 20 * time.Second
+	// healthQueryTimeout bounds each database query a health round makes
+	// (loading the profiles, counting a profile's phones for a log line).
+	healthQueryTimeout = 3 * time.Second
+	// healthBusyRetries is how often a watcher round retries, after a short
+	// random wait, when an apply or request holds the profiles.
+	healthBusyRetries = 10
+	healthRetryMin    = 250 * time.Millisecond
+	healthRetryJitter = time.Second
 )
+
+// healthProbeTimeout bounds one profile's probe, so a hanging command
+// costs that profile's check only. A variable for tests.
+var healthProbeTimeout = 5 * time.Second
 
 // TunnelHealth is a profile's tunnel state for admins.
 type TunnelHealth struct {
@@ -254,7 +264,9 @@ func aggregate(states []string) string {
 		return TunnelDegraded
 	case connecting > 0:
 		return TunnelConnecting
-	case up > 0:
+	case up == len(states):
+		// Every peer, so a peer that was down and is merely quiet after a
+		// re-apply can't end an outage while another peer answers.
 		return TunnelUp
 	default:
 		return TunnelIdle

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/netip"
 	"os"
 	"strings"
@@ -437,7 +438,9 @@ func (s *Service) applyFailed(ctx context.Context, p *profile) {
 		return
 	}
 	if tr, ok := s.health.applyFailed(p.id, s.now()); ok {
-		s.logTransition(ctx, p, tr)
+		// No phone count: the apply's context may be nearly spent, and the
+		// profiles after this one still need it.
+		s.logTransition(ctx, p, tr, false)
 	}
 }
 
@@ -558,28 +561,46 @@ func (s *Service) DownProfiles() map[string]bool {
 // CheckHealth probes every enabled profile's tunnel once and logs changes
 // of state. It skips the round (returning false) while an apply or another
 // request holds the profiles, so it never sees a half-recreated tunnel and
-// never blocks shutdown.
+// never blocks shutdown; it also returns false if the profiles can't be
+// loaded. ctx is the watcher's lifetime: its end stops the round, while a
+// hanging probe or query only times out on its own.
 func (s *Service) CheckHealth(ctx context.Context) bool {
+	return s.checkRound(ctx) == roundRan
+}
+
+type roundResult int
+
+const (
+	roundRan roundResult = iota
+	roundBusy
+	roundFailed
+)
+
+func (s *Service) checkRound(ctx context.Context) roundResult {
 	if !s.mu.TryLock() {
-		return false
+		return roundBusy
 	}
 	defer s.mu.Unlock()
-	profiles, err := s.load(ctx, s.DB, "")
+	lctx, cancel := context.WithTimeout(ctx, healthQueryTimeout)
+	profiles, err := s.load(lctx, s.DB, "")
+	cancel()
 	if err != nil {
 		if ctx.Err() == nil {
 			s.Logger.Warn("vpn: tunnel health check skipped", "error", err)
 		}
-		return false
+		return roundFailed
 	}
 	t := s.tunnels()
 	for _, p := range profiles {
 		if !p.enabled || s.errs[p.slot] != nil {
 			continue // disabled, or apply_failed is already published
 		}
-		res, err := t.probe(ctx, p.slot, p.cfg)
+		pctx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
+		res, err := t.probe(pctx, p.slot, p.cfg)
+		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
-				return false // shutting down: not a finding
+				return roundFailed // shutting down: not a finding
 			}
 			if s.health.probeFailed(p.id) {
 				// err never carries command output (see errProbe).
@@ -588,14 +609,14 @@ func (s *Service) CheckHealth(ctx context.Context) bool {
 			continue
 		}
 		if tr, ok := s.health.observe(p.id, res, s.now(), s.staleAfter()); ok {
-			s.logTransition(ctx, p, tr)
+			s.logTransition(ctx, p, tr, true)
 		}
 	}
-	return true
+	return roundRan
 }
 
-// WatchHealth runs CheckHealth now and then every interval until ctx ends.
-// The returned channel closes once it has stopped.
+// WatchHealth runs a health round now and then every interval until ctx
+// ends. The returned channel closes once it has stopped.
 func (s *Service) WatchHealth(ctx context.Context, every time.Duration) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
@@ -603,9 +624,7 @@ func (s *Service) WatchHealth(ctx context.Context, every time.Duration) <-chan s
 		tick := time.NewTicker(every)
 		defer tick.Stop()
 		for {
-			round, cancel := context.WithTimeout(ctx, healthRoundTimeout)
-			s.CheckHealth(round)
-			cancel()
+			s.watchRound(ctx)
 			select {
 			case <-ctx.Done():
 				return
@@ -616,9 +635,32 @@ func (s *Service) WatchHealth(ctx context.Context, every time.Duration) <-chan s
 	return done
 }
 
+// watchRound runs one round, retrying after a short random wait while the
+// profiles are busy, so a request polled on a similar period can't keep
+// every round from running.
+func (s *Service) watchRound(ctx context.Context) {
+	for try := 0; ; try++ {
+		if s.checkRound(ctx) != roundBusy {
+			return
+		}
+		if try == healthBusyRetries {
+			s.Logger.Debug("vpn: tunnel health round skipped; profiles busy")
+			return
+		}
+		wait := time.NewTimer(healthRetryMin + rand.N(healthRetryJitter))
+		select {
+		case <-ctx.Done():
+			wait.Stop()
+			return
+		case <-wait.C:
+		}
+	}
+}
+
 // logTransition logs a change of a profile's tunnel state. Called with
-// s.mu held.
-func (s *Service) logTransition(ctx context.Context, p *profile, tr transition) {
+// s.mu held. countPhones adds how many phones use the profile, when a
+// bounded query can tell.
+func (s *Service) logTransition(ctx context.Context, p *profile, tr transition, countPhones bool) {
 	h := tr.health
 	lastHandshake := "never"
 	if h.LastHandshake != nil {
@@ -627,9 +669,11 @@ func (s *Service) logTransition(ctx context.Context, p *profile, tr transition) 
 	attrs := []any{"profile", p.name, "iface", p.slot.iface(), "last_handshake", lastHandshake}
 	switch {
 	case tr.to == TunnelDown:
-		var phones int
-		_ = s.DB.QueryRow(ctx, "SELECT count(*) FROM devices WHERE vpn_profile_id = $1", p.id).Scan(&phones)
-		attrs = append(attrs, "phones", phones)
+		if countPhones {
+			if n, ok := s.phonesOn(ctx, p.id); ok {
+				attrs = append(attrs, "phones", n)
+			}
+		}
 		switch h.Reason {
 		case ReasonNotRunning:
 			s.Logger.Warn("vpn: tunnel down: interface not running; its phones have no internet", attrs...)
@@ -646,6 +690,17 @@ func (s *Service) logTransition(ctx context.Context, p *profile, tr transition) 
 		s.Logger.Info("vpn: tunnel back up", "profile", p.name, "iface", p.slot.iface(),
 			"down_for", tr.downFor.Round(time.Second).String())
 	}
+}
+
+// phonesOn counts the phones assigned to a profile, for a log line only.
+func (s *Service) phonesOn(ctx context.Context, id string) (int, bool) {
+	qctx, cancel := context.WithTimeout(ctx, healthQueryTimeout)
+	defer cancel()
+	var n int
+	if err := s.DB.QueryRow(qctx, "SELECT count(*) FROM devices WHERE vpn_profile_id = $1", id).Scan(&n); err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 // downPeers lists the public keys (not secret) of peers that are down.
