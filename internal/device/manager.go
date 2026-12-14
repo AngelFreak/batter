@@ -537,6 +537,9 @@ type DeviceInfo struct {
 	// VPNProfileID is set when the device has internet, through that profile.
 	VPNProfileID   string `json:"vpn_profile_id,omitempty"`
 	VPNProfileName string `json:"vpn_profile_name,omitempty"`
+	// VPNDown marks a phone whose profile's tunnel is down: nothing it sends
+	// reaches the internet (the kill switch keeps it from going direct).
+	VPNDown bool `json:"vpn_down,omitempty"`
 	// Connection is how adb reaches the device: "usb" or "lan" (ethernet
 	// adapter, adb over TCP at LANAddress).
 	Connection string `json:"connection,omitempty"`

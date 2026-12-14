@@ -54,7 +54,11 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 
 	// Handlers
 	authHandler := handlers.NewAuthHandler(cfg.DB, cfg.JWTManager, cfg.Logger)
-	deviceHandler := handlers.NewDeviceHandler(cfg.DeviceManager, cfg.DB, cfg.LAN, cfg.Logger)
+	var vpnHealth handlers.VPNHealth
+	if cfg.VPN != nil { // a nil *vpn.Service in the interface wouldn't be nil
+		vpnHealth = cfg.VPN
+	}
+	deviceHandler := handlers.NewDeviceHandler(cfg.DeviceManager, cfg.DB, cfg.LAN, vpnHealth, cfg.Logger)
 	deviceWSHandler := handlers.NewDeviceWSHandler(cfg.DeviceManager, cfg.Logger, cfg.AllowedOrigins)
 	userHandler := handlers.NewUserHandler(cfg.DB, cfg.Logger)
 	groupHandler := handlers.NewGroupHandler(cfg.DB, cfg.DeviceManager, cfg.Logger)

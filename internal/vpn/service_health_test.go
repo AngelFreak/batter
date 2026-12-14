@@ -1,0 +1,370 @@
+package vpn
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// Tunnel health on the wired path: Service with a real database, the fake
+// system serving scripted `wg show dump` output (the handshake source) and
+// a fake clock.
+
+// logBuf collects log lines for assertions.
+type logBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *logBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *logBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func (l *logBuf) count(substr string) int { return strings.Count(l.String(), substr) }
+
+// clock is a settable fake time.
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *clock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *clock) set(secs int) {
+	c.mu.Lock()
+	c.t = at(secs)
+	c.mu.Unlock()
+}
+
+type healthEnv struct {
+	svc   *Service
+	sys   *fakeSystem
+	clock *clock
+	logs  *logBuf
+}
+
+func newHealthEnv(t *testing.T, sys *fakeSystem) *healthEnv {
+	t.Helper()
+	e := &healthEnv{sys: sys, clock: &clock{t: t0}, logs: &logBuf{}}
+	e.svc = &Service{
+		DB:     testDB(t, ""),
+		Run:    sys.run,
+		Logger: slog.New(slog.NewTextHandler(e.logs, nil)),
+		Now:    e.clock.now,
+	}
+	return e
+}
+
+// serve sets the dump: one line per peer (handshake at hs seconds, -1 =
+// never; tx bytes), with the sample's peer key.
+func (e *healthEnv) serve(hs int, tx int64) {
+	h := int64(0)
+	if hs >= 0 {
+		h = at(hs).Unix()
+	}
+	e.sys.mu.Lock()
+	e.sys.dump = fmt.Sprintf("%s\t%s\t51820\toff\n%s\t%s\t192.0.2.1:51820\t0.0.0.0/0,::/0\t%d\t0\t%d\t25\n",
+		testPriv, testPub, testPub, testPSK, h, tx)
+	e.sys.mu.Unlock()
+}
+
+// round sets the clock and runs one health check.
+func (e *healthEnv) round(t *testing.T, secs, hs int, tx int64) {
+	t.Helper()
+	e.clock.set(secs)
+	e.serve(hs, tx)
+	if !e.svc.CheckHealth(context.Background()) {
+		t.Fatalf("CheckHealth at %ds skipped", secs)
+	}
+}
+
+func (e *healthEnv) tunnel(t *testing.T, id string) TunnelHealth {
+	t.Helper()
+	p, err := e.svc.Get(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Tunnel == nil {
+		t.Fatalf("profile %s has no tunnel health", id)
+	}
+	return *p.Tunnel
+}
+
+// killTunnel takes every enabled profile from up to down: a handshake at
+// base, then tx rising with no handshake. It ends at base+250.
+func (e *healthEnv) killTunnel(t *testing.T, base int) {
+	t.Helper()
+	e.round(t, base, base, 1000)
+	e.round(t, base+190, base, 1000)
+	e.round(t, base+220, base, 1148)
+	e.round(t, base+250, base, 1296)
+}
+
+func TestCheckHealthReportsADeadTunnelOnce(t *testing.T) {
+	e := newHealthEnv(t, &fakeSystem{})
+	ctx := context.Background()
+	p, err := e.svc.Create(ctx, "PL1", sample, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addDevice(t, e.svc.DB, "PHONE1")
+	assign(t, e.svc.DB, "PHONE1", p.ID)
+	if got := e.tunnel(t, p.ID); got.State != TunnelUnknown {
+		t.Fatalf("before any check: %q, want unknown", got.State)
+	}
+	if !strings.Contains(e.logs.String(), "tunnel configured; waiting for a handshake") {
+		t.Errorf("apply log doesn't say it's waiting for a handshake:\n%s", e.logs)
+	}
+
+	e.round(t, 1000, 1000, 1000)
+	if got := e.tunnel(t, p.ID); got.State != TunnelUp {
+		t.Fatalf("fresh handshake: %q, want up", got.State)
+	}
+	e.round(t, 1190, 1000, 1000)
+	e.round(t, 1220, 1000, 1148)
+	e.round(t, 1250, 1000, 1296)
+	got := e.tunnel(t, p.ID)
+	if got.State != TunnelDown || got.Reason != ReasonNoHandshake ||
+		got.LastHandshake == nil || !got.LastHandshake.Equal(at(1000)) ||
+		got.DownSince == nil || !got.DownSince.Equal(at(1250)) {
+		t.Fatalf("tunnel %+v, want down/no_handshake since 1250, last handshake 1000", got)
+	}
+	if !e.svc.DownProfiles()[p.ID] {
+		t.Error("DownProfiles doesn't hold the profile")
+	}
+	list, err := e.svc.List(ctx)
+	if err != nil || len(list) != 1 || list[0].Tunnel == nil || list[0].Tunnel.State != TunnelDown {
+		t.Fatalf("List: %+v, %v", list, err)
+	}
+	// More rounds, tx flat or rising: still down, no more warnings.
+	e.round(t, 1280, 1000, 1296)
+	e.round(t, 1310, 1000, 1444)
+	if n := e.logs.count("tunnel down: no handshake"); n != 1 {
+		t.Errorf("%d 'tunnel down' warnings, want 1:\n%s", n, e.logs)
+	}
+	line := e.logs.String()
+	if !strings.Contains(line, "level=WARN") || !strings.Contains(line, "phones=1") ||
+		!strings.Contains(line, "profile=PL1") || !strings.Contains(line, "last_handshake="+at(1000).Format(time.RFC3339)) {
+		t.Errorf("warning lacks level, profile, phones or handshake:\n%s", line)
+	}
+	for _, secret := range []string{testPriv, testPSK} {
+		if strings.Contains(line, secret) {
+			t.Fatalf("a key reached the log:\n%s", line)
+		}
+	}
+
+	// The server answers again.
+	e.round(t, 1340, 1335, 1600)
+	if got := e.tunnel(t, p.ID); got.State != TunnelUp || got.DownSince != nil {
+		t.Errorf("after recovery: %+v", got)
+	}
+	if e.svc.DownProfiles()[p.ID] {
+		t.Error("still in DownProfiles after recovery")
+	}
+	if n := e.logs.count("tunnel back up"); n != 1 || !strings.Contains(e.logs.String(), "down_for=1m30s") {
+		t.Errorf("%d recoveries logged, want 1 with down_for=1m30s:\n%s", n, e.logs)
+	}
+}
+
+func TestCheckHealthRunsOnlyReadCommands(t *testing.T) {
+	e := newHealthEnv(t, &fakeSystem{})
+	if _, err := e.svc.Create(context.Background(), "PL1", sample, true); err != nil {
+		t.Fatal(err)
+	}
+	e.sys.reset()
+	e.round(t, 1000, 1000, 1000)
+	e.sys.mu.Lock()
+	defer e.sys.mu.Unlock()
+	for _, c := range e.sys.log {
+		if c != "ip -o link show wg0" && c != "wg show wg0 dump" {
+			t.Errorf("health check ran %q", c)
+		}
+	}
+	if len(e.sys.log) != 2 {
+		t.Errorf("ran %q, want the two reads", e.sys.log)
+	}
+}
+
+func TestApplyFailureIsDownBeforeAnyCheck(t *testing.T) {
+	for _, fail := range []string{"nft", "ip rule add", "wg setconf"} {
+		t.Run(fail, func(t *testing.T) {
+			e := newHealthEnv(t, &fakeSystem{fail: fail})
+			p, err := e.svc.Create(context.Background(), "PL1", sample, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.Tunnel == nil || p.Tunnel.State != TunnelDown || p.Tunnel.Reason != ReasonApplyFailed {
+				t.Fatalf("tunnel %+v, want down/apply_failed", p.Tunnel)
+			}
+			if !e.svc.DownProfiles()[p.ID] {
+				t.Error("not in DownProfiles")
+			}
+			if !strings.Contains(e.logs.String(), "tunnel down: not applied") {
+				t.Errorf("no warning:\n%s", e.logs)
+			}
+			// A probe doesn't paper over it.
+			e.round(t, 1000, 1000, 1000)
+			if got := e.tunnel(t, p.ID); got.Reason != ReasonApplyFailed {
+				t.Errorf("after a check: %+v, want apply_failed kept", got)
+			}
+		})
+	}
+}
+
+func TestDisableAndDeleteEndTheOutage(t *testing.T) {
+	e := newHealthEnv(t, &fakeSystem{})
+	ctx := context.Background()
+	p, err := e.svc.Create(ctx, "PL1", sample, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.killTunnel(t, 1000)
+	off := false
+	got, err := e.svc.Update(ctx, p.ID, ProfileUpdate{Enabled: &off})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tunnel != nil || e.svc.DownProfiles()[p.ID] {
+		t.Errorf("disabled profile still has health %+v / is down", got.Tunnel)
+	}
+	if !strings.Contains(e.logs.String(), "tunnel down ended: profile disabled") {
+		t.Errorf("no 'ended' log on disable:\n%s", e.logs)
+	}
+
+	q, err := e.svc.Create(ctx, "PL2", profileConf("10.65.0.1"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// q is in slot 1 (wg1); kill it the same way (PL1, disabled, isn't probed).
+	e.killTunnel(t, 2000)
+	if !e.svc.DownProfiles()[q.ID] {
+		t.Fatal("PL2 not down")
+	}
+	if _, err := e.svc.Delete(ctx, q.ID); err != nil {
+		t.Fatal(err)
+	}
+	if e.svc.DownProfiles()[q.ID] {
+		t.Error("deleted profile still down")
+	}
+	if !strings.Contains(e.logs.String(), "tunnel down ended: profile deleted") {
+		t.Errorf("no 'ended' log on delete:\n%s", e.logs)
+	}
+}
+
+func TestReapplyKeepsTheOutageOpenUntilUp(t *testing.T) {
+	e := newHealthEnv(t, &fakeSystem{})
+	ctx := context.Background()
+	p, err := e.svc.Create(ctx, "PL1", sample, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.killTunnel(t, 1000)
+	e.clock.set(1300)
+	conf := profileConf("10.64.0.9")
+	got, err := e.svc.Update(ctx, p.ID, ProfileUpdate{Config: &conf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tunnel.State != TunnelUnknown || got.Tunnel.DownSince == nil {
+		t.Fatalf("after re-apply %+v, want unknown with the outage open", got.Tunnel)
+	}
+	e.round(t, 1330, -1, 0)
+	e.round(t, 1360, 1355, 500)
+	if n := e.logs.count("tunnel back up"); n != 1 {
+		t.Errorf("%d recoveries logged, want 1:\n%s", n, e.logs)
+	}
+}
+
+func TestProbeFailureKeepsTheLastState(t *testing.T) {
+	e := newHealthEnv(t, &fakeSystem{})
+	p, err := e.svc.Create(context.Background(), "PL1", sample, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.killTunnel(t, 1000)
+	e.sys.mu.Lock()
+	e.sys.fail = "wg show"
+	e.sys.mu.Unlock()
+	e.round(t, 1280, 1000, 1296)
+	e.round(t, 1310, 1000, 1296)
+	got := e.tunnel(t, p.ID)
+	if got.State != TunnelDown || !got.CheckedAt.Equal(at(1250)) {
+		t.Errorf("after failed probes %+v, want down, checked_at 1250", got)
+	}
+	if n := e.logs.count("tunnel health check failed"); n != 1 {
+		t.Errorf("%d probe-failure warnings, want 1:\n%s", n, e.logs)
+	}
+	if strings.Contains(e.logs.String(), testPriv) {
+		t.Fatal("a key reached the log")
+	}
+}
+
+func TestCheckHealthSkipsWhileProfilesAreBusy(t *testing.T) {
+	e := newHealthEnv(t, &fakeSystem{})
+	e.svc.mu.Lock()
+	skipped := !e.svc.CheckHealth(context.Background())
+	e.svc.mu.Unlock()
+	if !skipped {
+		t.Error("CheckHealth ran while s.mu was held")
+	}
+}
+
+func TestWatchHealthStopsWhenCancelled(t *testing.T) {
+	e := newHealthEnv(t, &fakeSystem{})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := e.svc.WatchHealth(ctx, time.Hour)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WatchHealth didn't stop")
+	}
+}
+
+func TestHealthIsRaceFree(t *testing.T) {
+	e := newHealthEnv(t, &fakeSystem{})
+	ctx := context.Background()
+	p, err := e.svc.Create(ctx, "PL1", sample, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.serve(1000, 1000)
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range 10 {
+				switch i {
+				case 0:
+					e.svc.CheckHealth(ctx)
+				case 1:
+					_, _ = e.svc.List(ctx)
+				case 2:
+					on := j%2 == 0
+					_, _ = e.svc.Update(ctx, p.ID, ProfileUpdate{Enabled: &on})
+				case 3:
+					_ = e.svc.DownProfiles()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
