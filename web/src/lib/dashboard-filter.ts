@@ -8,7 +8,7 @@ export type StatusFilter = 'all' | 'streaming' | 'idle' | 'attention' | 'offline
 
 type Device = Pick<
   DeviceInfo,
-  'serial' | 'status' | 'has_session' | 'needs_reprovision' | 'nickname' | 'model' | 'product'
+  'serial' | 'status' | 'has_session' | 'needs_reprovision' | 'nickname' | 'model' | 'product' | 'vpn_down'
 >;
 
 export function statusBucket(d: Device): Exclude<StatusFilter, 'all'> {
@@ -19,11 +19,31 @@ export function statusBucket(d: Device): Exclude<StatusFilter, 'all'> {
   return 'offline';
 }
 
+/**
+ * Whether a phone needs someone to act: its status says so, or it has no
+ * internet because its VPN tunnel is down. A streaming phone with no
+ * internet is still counted as streaming too.
+ */
+export function needsAttention(d: Device): boolean {
+  return statusBucket(d) === 'attention' || !!d.vpn_down;
+}
+
+function matches(d: Device, status: StatusFilter): boolean {
+  if (status === 'all') return true;
+  if (status === 'attention') return needsAttention(d);
+  return statusBucket(d) === status;
+}
+
 export type StatusCounts = Record<StatusFilter, number>;
 
+/** Tile counts; each equals what its filter shows. */
 export function countByStatus(devices: Device[]): StatusCounts {
   const counts: StatusCounts = { all: devices.length, streaming: 0, idle: 0, attention: 0, offline: 0 };
-  for (const d of devices) counts[statusBucket(d)]++;
+  for (const d of devices) {
+    const b = statusBucket(d);
+    if (b !== 'attention') counts[b]++;
+    if (needsAttention(d)) counts.attention++;
+  }
   return counts;
 }
 
@@ -36,6 +56,10 @@ export type SortKey = 'name' | 'status';
 
 const BUCKET_ORDER: Record<Exclude<StatusFilter, 'all'>, number> = { attention: 0, streaming: 1, idle: 2, offline: 3 };
 
+function sortBucket(d: Device): Exclude<StatusFilter, 'all'> {
+  return needsAttention(d) ? 'attention' : statusBucket(d);
+}
+
 export interface FilterOptions {
   status: StatusFilter;
   query: string;
@@ -45,14 +69,14 @@ export interface FilterOptions {
 export function filterDevices<T extends Device>(devices: T[], opts: FilterOptions): T[] {
   const q = opts.query.trim().toLowerCase();
   const out = devices.filter((d) => {
-    if (opts.status !== 'all' && statusBucket(d) !== opts.status) return false;
+    if (!matches(d, opts.status)) return false;
     if (!q) return true;
     return [d.nickname, d.model, d.product, d.serial].some((f) => f?.toLowerCase().includes(q));
   });
   const byName = (a: T, b: T) => displayName(a).localeCompare(displayName(b), undefined, { numeric: true });
   out.sort(
     opts.sort === 'status'
-      ? (a, b) => BUCKET_ORDER[statusBucket(a)] - BUCKET_ORDER[statusBucket(b)] || byName(a, b)
+      ? (a, b) => BUCKET_ORDER[sortBucket(a)] - BUCKET_ORDER[sortBucket(b)] || byName(a, b)
       : byName,
   );
   return out;

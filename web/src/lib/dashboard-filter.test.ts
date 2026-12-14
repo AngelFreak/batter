@@ -57,3 +57,24 @@ test('the empty state says why', () => {
   });
   assert.equal(emptyReason({ ...base, total: 5, inGroup: 5, shown: 2 }), null);
 });
+
+test('a phone with no internet needs attention, and a streaming one still counts as streaming', () => {
+  const withVPN = [
+    ...fleet,
+    dev('S6', { nickname: 'VPN live', has_session: true, vpn_down: true, vpn_profile_name: 'PL1' }),
+    dev('S7', { nickname: 'VPN off', status: 'disconnected', vpn_down: true }),
+  ];
+  const c = countByStatus(withVPN);
+  assert.equal(c.streaming, 2);
+  assert.equal(c.offline, 2);
+  assert.equal(c.attention, 4);
+  for (const status of ['streaming', 'idle', 'attention', 'offline'] as const) {
+    assert.equal(filterDevices(withVPN, { status, query: '', sort: 'name' }).length, c[status], status);
+  }
+  const attention = filterDevices(withVPN, { status: 'attention', query: '', sort: 'name' }).map((d) => d.serial);
+  assert.ok(attention.includes('S6') && attention.includes('S7'), attention.join());
+  assert.equal(statusBucket(withVPN[5]), 'streaming');
+  // Status sort puts them with attention.
+  const byStatus = filterDevices(withVPN, { status: 'all', query: '', sort: 'status' }).map((d) => d.serial);
+  assert.deepEqual(byStatus.slice(0, 4).sort(), ['S3', 'S5', 'S6', 'S7']);
+});

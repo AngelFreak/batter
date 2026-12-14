@@ -118,6 +118,9 @@ export interface DeviceInfo {
   // Set when the phone has internet: only through this VPN profile.
   vpn_profile_id?: string;
   vpn_profile_name?: string;
+  // Its profile's tunnel is down: the phone has no internet (it never goes
+  // out directly) until the tunnel is back.
+  vpn_down?: boolean;
   // How adb reaches it: USB, or the phone network (ethernet adapter).
   connection?: 'usb' | 'lan';
   lan_address?: string;
@@ -717,7 +720,24 @@ export interface VPNProfile {
       tx_bytes: number;
     }[];
   };
+  // Whether the tunnel carries traffic (enabled profiles). status.up only
+  // says the interface exists.
+  tunnel?: TunnelHealth;
   apply_error?: string;
+}
+
+export type TunnelState = 'unknown' | 'up' | 'connecting' | 'idle' | 'degraded' | 'down';
+
+export interface TunnelHealth {
+  state: TunnelState;
+  reason?: 'no_handshake' | 'not_running' | 'apply_failed';
+  // Newest handshake among the peers; absent = never since it was applied.
+  last_handshake?: string;
+  // When the current outage (down or degraded) began.
+  down_since?: string;
+  // Last successful check.
+  checked_at?: string;
+  peers: { public_key: string; state: TunnelState; last_handshake?: string }[];
 }
 
 export interface VPNProfileName {
