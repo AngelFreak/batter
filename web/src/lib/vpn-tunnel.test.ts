@@ -139,6 +139,7 @@ test('one of two down peers back: partly back, not "never had an answer"', () =>
   assert.equal(v.tone, 'warn', "B's outage keeps the warning");
   const b = tunnelBanner(p, now) ?? '';
   assert.doesNotMatch(b, /never had an answer/);
+  assert.doesNotMatch(b, /have no internet/, 'the recovered peer may carry traffic');
   assert.match(b, /others still aren't answering/);
 });
 

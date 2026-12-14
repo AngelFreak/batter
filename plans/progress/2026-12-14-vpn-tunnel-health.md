@@ -269,6 +269,15 @@ except one:
 Mutations: making `partlyRenewed` always false, and making the banner ignore it.
 Both were killed (1 web test fails each).
 
+### Round 5 (2026-12-14)
+
+Codex reviewed `916a628` (`plans/reviews/2026-12-14-vpn-tunnel-health-codex-code-r5.md`).
+It found finding 15 only partly resolved: the partial-recovery banner still said the
+phones "have no internet", although the peer that came back may already carry
+traffic. No other merge blockers. The banner now says part of the traffic may be
+getting through, and the test rejects "have no internet". Putting the outage claim
+back makes 1 web test fail.
+
 #### Re-runs after the fixes
 
 - **`test/vpnit`** on `7ace1a4` (round-1 fixes): **PASS** in 484 s, every subtest.

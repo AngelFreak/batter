@@ -153,7 +153,7 @@ export function tunnelBanner(p: Profile, now: number): string | null {
   // A handshake newer than the check: the header says it's being checked.
   if (newerHandshake(p)) return null;
   if (partlyRenewed(p)) {
-    return `Its ${phones(p.devices)} no internet until the next check confirms otherwise. Some peers handshook after the last check, but others still aren't answering; check the VPN server for those.`;
+    return `Some of this profile's peers handshook after the last check, so part of its phones' traffic may be getting through; others still aren't answering. The next check confirms which; check the VPN server for the rest.`;
   }
   if (t.state === 'degraded') {
     return "Some of this profile's peers aren't answering, so its phones may lose part of their traffic.";
