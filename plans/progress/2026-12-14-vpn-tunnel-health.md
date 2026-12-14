@@ -231,6 +231,30 @@ The tree diff was identical before and after the run.
 | newer handshake without a checked peer (re-run so it type-checks) | killed: 1 web test fails |
 | idle text ignores answering peers | killed: 1 web test(s) fail |
 
+### Round 3 (2026-12-14)
+
+Codex reviewed `d03aa11` (`plans/reviews/2026-12-14-vpn-tunnel-health-codex-code-r3.md`):
+**APPROVE WITH CHANGES**. Findings 5, 6 and 9–12 are resolved. It raised two more:
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| 13 (med) | The newer-handshake check looked at the whole profile: a healthy peer renewing hid another peer's outage, and an idle peer's new handshake left "no recent handshake" | Judged per peer: down or degraded reads "checking" only when every down peer has a newer handshake; idle does when an idle peer has one | `vpn-tunnel.test.ts` "a newer handshake is judged per peer" |
+| 14 (med) | Starting the wait after each round stretched the period by the round's length: a 14 s round gave 44 s, past the plan's bound | Back to a ticker, so rounds start every 30 s; a tick that came due during an overrunning round is dropped. The "within 30 seconds" promise was removed from the UI | `TestWatchHealthKeepsItsPeriod`, `TestWatchHealthSkipsATickMissedDuringARound` |
+
+Worst-case timing per round:
+- the profiles are held at most 15 s (the round budget);
+- with up to 10 busy retries of at most 1.25 s each, a round ends within about
+  27.5 s, inside the 30 s period.
+
+Mutation check (the tree diff was identical before and after):
+
+| Mutation | Result |
+|---|---|
+| period counted from each round's end | killed: --- FAIL: TestWatchHealthKeepsItsPeriod |
+| no drop of a tick due during the round | first survived; `TestWatchHealthSkipsATickMissedDuringARound` was added, and it now kills it (catch-up rounds 601 ms apart) |
+| any peer renewing clears down | killed: 1 web test fails |
+| idle ignores renewed peers | killed: 1 web test fails |
+
 #### Re-runs after the fixes
 
 - **`test/vpnit`** on `7ace1a4` (round-1 fixes): **PASS** in 484 s, every subtest.

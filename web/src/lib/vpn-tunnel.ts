@@ -29,20 +29,30 @@ function clock(iso: string, now: number): string {
     : d.toLocaleString();
 }
 
+/** Whether a checked peer's live handshake (read with the page) is newer than the check saw. */
+function renewed(p: Profile, peer: TunnelHealth['peers'][number]): boolean {
+  const live = p.status?.peers.find((l) => l.public_key === peer.public_key);
+  if (!live?.latest_handshake) return false;
+  const seen = peer.last_handshake ? Date.parse(peer.last_handshake) : 0;
+  return Date.parse(live.latest_handshake) > seen + 1000;
+}
+
 /**
- * Whether a peer's live handshake (read with the page) is newer than the
- * last check saw: the check's state may be about to change.
+ * Whether live handshakes since the last check may clear its finding, so the
+ * header should say it is being checked. Judged per peer: for down or
+ * degraded, every down peer must have a newer handshake (one healthy peer
+ * renewing proves nothing about another); for idle, any idle peer will do.
  */
 export function newerHandshake(p: Profile): boolean {
   const t = p.tunnel;
   if (!t || !p.status) return false;
-  return p.status.peers.some((live) => {
-    const checked = t.peers.find((h) => h.public_key === live.public_key);
-    // No checked peer (e.g. not_running): nothing to compare with.
-    if (!live.latest_handshake || !checked) return false;
-    const seen = checked.last_handshake ? Date.parse(checked.last_handshake) : 0;
-    return Date.parse(live.latest_handshake) > seen + 1000;
-  });
+  if (t.state === 'down' || t.state === 'degraded') {
+    // No checked peers (e.g. not_running): nothing to compare with.
+    const down = t.peers.filter((peer) => peer.state === 'down');
+    return down.length > 0 && down.every((peer) => renewed(p, peer));
+  }
+  if (t.state === 'idle') return t.peers.some((peer) => peer.state === 'idle' && renewed(p, peer));
+  return false;
 }
 
 /** "3m ago", "2h ago", or a date for anything older than a day. */
@@ -75,8 +85,8 @@ export function tunnelView(p: Profile, now: number): StatusView {
       `Batter couldn't check this tunnel since then; it last read "${current.label}".`,
     );
   }
-  if ((p.tunnel?.state === 'down' || p.tunnel?.state === 'degraded') && newerHandshake(p)) {
-    return v('New handshake; checking…', 'muted', 'ring', 'confirming', 'A handshake came in after the last check; the next check, within 30 seconds, confirms it.');
+  if (newerHandshake(p)) {
+    return v('New handshake; checking…', 'muted', 'ring', 'confirming', 'A handshake came in after the last check; the next check confirms it.');
   }
   return current;
 }

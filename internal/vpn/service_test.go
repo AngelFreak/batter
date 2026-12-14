@@ -28,6 +28,7 @@ var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 type fakeSystem struct {
 	mu    sync.Mutex
 	log   []string
+	when  []time.Time // when each log entry ran
 	stdin map[string]string
 	fail  string   // commands containing this fail
 	hang  []string // commands containing any of these block until their context ends
@@ -46,6 +47,7 @@ func (f *fakeSystem) run(ctx context.Context, stdin, name string, args ...string
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.log = append(f.log, cmd)
+	f.when = append(f.when, time.Now())
 	if stdin != "" {
 		if f.stdin == nil {
 			f.stdin = map[string]string{}
@@ -92,6 +94,7 @@ func (f *fakeSystem) has(prefix string) bool {
 func (f *fakeSystem) reset() {
 	f.mu.Lock()
 	f.log = nil
+	f.when = nil
 	f.mu.Unlock()
 }
 

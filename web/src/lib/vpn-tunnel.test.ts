@@ -86,6 +86,35 @@ test('a handshake newer than the last check is not paired with "no handshake"', 
   assert.equal(tunnelView(off, now).label, 'Tunnel not running');
 });
 
+test('a newer handshake is judged per peer', () => {
+  const live = (k: string, iso?: string) => ({ public_key: k, latest_handshake: iso, rx_bytes: 1, tx_bytes: 1 });
+  const fresh = new Date(now - 2000).toISOString();
+  const degraded = (statusPeers: ReturnType<typeof live>[]) => ({
+    ...profile({
+      state: 'degraded',
+      peers: [
+        { public_key: 'A', state: 'up', last_handshake: minsAgo(1) },
+        { public_key: 'B', state: 'down', last_handshake: minsAgo(600) },
+      ],
+    }),
+    status: { up: true, peers: statusPeers },
+  });
+  // Healthy A renewed; B still down: the warning stays.
+  const aOnly = degraded([live('A', fresh), live('B', minsAgo(600))]);
+  assert.equal(tunnelView(aOnly, now).label, 'Partly down');
+  assert.ok(tunnelBanner(aOnly, now));
+  // B, the down peer, renewed: being checked.
+  const bToo = degraded([live('A', minsAgo(1)), live('B', fresh)]);
+  assert.equal(tunnelView(bToo, now).label, 'New handshake; checking…');
+  assert.equal(tunnelBanner(bToo, now), null);
+  // An idle peer that just handshook doesn't leave "no recent handshake" up.
+  const idle = {
+    ...profile({ state: 'idle', peers: [{ public_key: 'A', state: 'idle', last_handshake: minsAgo(60) }] }),
+    status: { up: true, peers: [live('A', fresh)] },
+  };
+  assert.equal(tunnelView(idle, now).label, 'New handshake; checking…');
+});
+
 test('idle text says which peers are idle', () => {
   const mixed = profile({ state: 'idle', peers: [{ public_key: 'A', state: 'up' }, { public_key: 'B', state: 'idle' }] });
   assert.match(tunnelView(mixed, now).hint, /^Some peers are answering/);

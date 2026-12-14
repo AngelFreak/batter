@@ -452,6 +452,75 @@ func TestRoundBudgetBoundsTheLockAndResumes(t *testing.T) {
 	}
 }
 
+func TestWatchHealthKeepsItsPeriod(t *testing.T) {
+	// Rounds start every period, not every period after the last ended:
+	// slow rounds mustn't stretch detection.
+	old := healthProbeTimeout
+	healthProbeTimeout = 300 * time.Millisecond
+	defer func() { healthProbeTimeout = old }()
+	e := newHealthEnv(t, &fakeSystem{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := e.svc.Create(ctx, "PL1", sample, true); err != nil {
+		t.Fatal(err)
+	}
+	e.sys.reset()
+	e.sys.hangOn("wg show wg0 dump") // each round takes 300 ms
+	done := e.svc.WatchHealth(ctx, 500*time.Millisecond)
+	time.Sleep(2900 * time.Millisecond) // rounds due at 0, 0.5, … 2.5 s: 6
+	cancel()
+	<-done
+	e.sys.mu.Lock()
+	rounds := 0
+	for _, c := range e.sys.log {
+		if c == "ip -o link show wg0" {
+			rounds++
+		}
+	}
+	e.sys.mu.Unlock()
+	// A period counted from each round's end gives 4 (every 0.8 s).
+	if rounds < 5 {
+		t.Errorf("%d rounds in 2.9 s with a 0.5 s period, want 6", rounds)
+	}
+}
+
+func TestWatchHealthSkipsATickMissedDuringARound(t *testing.T) {
+	// A round longer than the period must not be followed by another at
+	// once (the tick that came due meanwhile): the next waits for a tick.
+	old := healthProbeTimeout
+	healthProbeTimeout = 600 * time.Millisecond
+	defer func() { healthProbeTimeout = old }()
+	e := newHealthEnv(t, &fakeSystem{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := e.svc.Create(ctx, "PL1", sample, true); err != nil {
+		t.Fatal(err)
+	}
+	e.sys.reset()
+	e.sys.hangOn("wg show wg0 dump") // each round takes 600 ms
+	done := e.svc.WatchHealth(ctx, 200*time.Millisecond)
+	time.Sleep(3 * time.Second)
+	cancel()
+	<-done
+	e.sys.mu.Lock()
+	var starts []time.Time
+	for i, c := range e.sys.log {
+		if c == "ip -o link show wg0" {
+			starts = append(starts, e.sys.when[i])
+		}
+	}
+	e.sys.mu.Unlock()
+	if len(starts) < 3 {
+		t.Fatalf("%d rounds, want at least 3", len(starts))
+	}
+	// Back to back would be 600 ms apart; waiting for the next tick, 800.
+	for i := 1; i < len(starts); i++ {
+		if gap := starts[i].Sub(starts[i-1]); gap < 700*time.Millisecond {
+			t.Errorf("round %d started %v after the previous: a catch-up round", i, gap)
+		}
+	}
+}
+
 func TestWatchHealthStopsWhenCancelled(t *testing.T) {
 	e := newHealthEnv(t, &fakeSystem{})
 	ctx, cancel := context.WithCancel(context.Background())

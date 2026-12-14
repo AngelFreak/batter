@@ -655,16 +655,20 @@ func (s *Service) WatchHealth(ctx context.Context, every time.Duration) <-chan s
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		tick := time.NewTicker(every)
+		defer tick.Stop()
 		for {
 			s.watchRound(ctx)
-			// The wait starts after the round, so an overrun can't queue a
-			// catch-up round right behind it.
-			wait := time.NewTimer(every)
+			// Keep the period, but drop a tick that came due during the
+			// round: no catch-up round right behind an overrun.
+			select {
+			case <-tick.C:
+			default:
+			}
 			select {
 			case <-ctx.Done():
-				wait.Stop()
 				return
-			case <-wait.C:
+			case <-tick.C:
 			}
 		}
 	}()
