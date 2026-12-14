@@ -255,3 +255,71 @@ func waitAudio(t *testing.T, s *device.Session, want int, within time.Duration) 
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// Simulate a proxy with ample TCP buffering. A short retransmission stall
+// and a sustained throughput dip must not turn into seconds of replay.
+// Send acknowledgements on a separate path with 120ms feedback delay.
+func TestMobileVideoThroughputDip(t *testing.T) {
+	t.Setenv("FAKEADB_STREAM_FPS", "30")
+	t.Setenv("FAKEADB_FRAME_BYTES", "3333") // ~800 kbps
+	session, base := fakePhoneSession(t, nil)
+	conn := dial(t, base+"video?flow=1")
+	defer conn.Close()
+	acks := make(chan time.Time, 64)
+	defer close(acks)
+	go func() {
+		for due := range acks {
+			time.Sleep(time.Until(due))
+			if conn.WriteMessage(ws.TextMessage, []byte("a")) != nil {
+				return
+			}
+		}
+	}()
+
+	start := time.Now()
+	var worst time.Duration
+	var prev uint32
+	var steady, recovered int
+	stalled := false
+	for time.Since(start) < 6*time.Second {
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		elapsed := time.Since(start)
+		// ~1.6 Mbps with jitter, dropping to ~0.4 Mbps for two seconds.
+		if elapsed >= 1500*time.Millisecond && elapsed < 3500*time.Millisecond {
+			time.Sleep(66 * time.Millisecond)
+		} else {
+			time.Sleep(time.Duration(12+prev%10) * time.Millisecond)
+		}
+		if !stalled && elapsed >= time.Second {
+			time.Sleep(100 * time.Millisecond)
+			stalled = true
+		}
+		acks <- time.Now().Add(120 * time.Millisecond)
+		if msg[0]&0x40 != 0 {
+			continue
+		}
+		seq := binary.BigEndian.Uint32(msg[16:])
+		if seq != prev+1 && msg[0]&0x20 == 0 && prev != 0 {
+			t.Fatalf("delta %d after %d", seq, prev)
+		}
+		prev = seq
+		age := time.Since(time.Unix(0, int64(binary.BigEndian.Uint64(msg[20:]))))
+		worst = max(worst, age)
+		if elapsed < time.Second {
+			steady++
+		}
+		if elapsed > 4500*time.Millisecond && age < 250*time.Millisecond {
+			recovered++
+		}
+	}
+	t.Logf("first second: %d frames, worst age %v, fresh frames in final 1.5s: %d", steady, worst, recovered)
+	if steady < 23 || worst > time.Second || recovered < 25 {
+		t.Fatal("video did not stay current through bandwidth change")
+	}
+	conn.Close()
+	waitSubscribers(t, session, 0, time.Second)
+}

@@ -1,3 +1,4 @@
+import { RTCVideo } from './rtc-video';
 import { getToken } from './auth';
 import { Reconnector } from './reconnect';
 import { parsePacketHeader } from './scrcpy-packet';
@@ -12,6 +13,9 @@ export class DeviceVideoPlayer {
   private sps: Uint8Array | null = null;
   private pps: Uint8Array | null = null;
   private configured = false;
+  private pendingAcks = 0;
+  private pendingFrame: VideoFrame | null = null;
+  private paint: number | null = null;
   private frameCount = 0;
   private lastFpsTime = 0;
   private _fps = 0;
@@ -22,9 +26,14 @@ export class DeviceVideoPlayer {
   private beforeReconnect: (() => Promise<unknown>) | null = null;
   private reconnector = new Reconnector(() => void this.reopen());
 
-  constructor(canvas: HTMLCanvasElement) {
+  private rtc: RTCVideo | null = null;
+  private fallback = false;
+  private generation = 0;
+
+  // Only the focused viewer opts in. Grid previews use the lighter socket.
+  constructor(canvas: HTMLCanvasElement, private transport?: (label: string) => void) {
     this.canvas = canvas;
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { desynchronized: true });
     if (!ctx) throw new Error("Failed to get 2d context");
     this.ctx = ctx;
   }
@@ -53,12 +62,14 @@ export class DeviceVideoPlayer {
   /** Stream video for serial, reconnecting with backoff until disconnect(). */
   connect(serial: string) {
     this.serial = serial;
+    this.fallback = false;
     this.stopped = false;
     this.reconnector.reset();
     this.open();
   }
 
   private async reopen() {
+    const generation = this.generation;
     if (this.beforeReconnect) {
       try {
         await this.beforeReconnect();
@@ -66,25 +77,90 @@ export class DeviceVideoPlayer {
         // proceed; a failed attempt just backs off further
       }
     }
-    if (!this.stopped) this.open();
+    if (!this.stopped && generation === this.generation) this.open();
   }
 
-  private open() {
+  private videoURL() {
     const token = getToken();
     const base =
       WS_BASE_URL ||
       `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}`;
-    const url = `${base}/ws/device/${encodeURIComponent(this.serial)}/video?token=${encodeURIComponent(token || '')}`;
+    return `${base}/ws/device/${encodeURIComponent(this.serial)}/video?token=${encodeURIComponent(token || '')}`;
+  }
 
+  private get supportsRTC() {
+    return !!this.transport &&
+      typeof RTCPeerConnection !== 'undefined' && typeof HTMLVideoElement !== 'undefined' &&
+      typeof HTMLVideoElement.prototype.requestVideoFrameCallback === 'function';
+  }
+
+  get canRetryRTC() {
+    return this.supportsRTC && this.fallback && !this.rtc && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  // Keep the working socket and its decoder until a fresh UDP picture
+  // is ready. A failed retry leaves the existing stream alone.
+  retryRTC() {
+    if (this.canRetryRTC && this.tryRTC()) this.transport?.('WebSocket · trying WebRTC');
+  }
+
+  private tryRTC(): boolean {
+    if (!this.supportsRTC) return false;
+    let playing = false;
+    const report = (details: string, rate: number) => {
+      if (!playing) return;
+      const label = rate ? `WebRTC · ${rate / 1000} kbps target` : 'WebRTC';
+      this.transport?.(details ? `${label} · ${details}` : label);
+    };
+    try {
+      this.rtc = new RTCVideo(this.videoURL() + '&rtc=1', (video, now, rate) => {
+        if (!playing) {
+          this.fallback = false;
+          const previous = this.ws;
+          this.ws = null;
+          previous?.close();
+          this.resetDecoder();
+          this.reconnector.reset();
+          playing = true;
+          report('', rate);
+          this.onStatusChange?.('streaming');
+        }
+        this.draw(video, video.videoWidth, video.videoHeight, now);
+      }, (restart) => {
+        this.rtc = null;
+        if (this.ws) {
+          this.transport?.('WebSocket');
+          return;
+        }
+        this.resetDecoder();
+        if (restart) {
+          this.onStatusChange?.('reconnecting');
+          this.reconnector.schedule();
+        } else {
+          this.fallback = true;
+          this.open();
+        }
+      }, report);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private open() {
     this.onStatusChange?.("connecting");
+    if (!this.fallback && this.tryRTC()) return;
 
-    const ws = new WebSocket(url);
+    this.fallback = true;
+    const url = this.videoURL();
+    const ws = new WebSocket(url + '&flow=1');
     this.ws = ws;
     ws.binaryType = "arraybuffer";
 
     // Handlers ignore events from sockets that have since been replaced.
     ws.onopen = () => {
       if (this.ws !== ws) return;
+      this.transport?.("WebSocket");
       this.onStatusChange?.("connected");
       this.initDecoder();
     };
@@ -93,11 +169,15 @@ export class DeviceVideoPlayer {
       if (this.ws !== ws) return;
       this.reconnector.reset();
       this.handleVideoMessage(event.data as ArrayBuffer);
+      this.pendingAcks++;
+      this.acknowledge();
     };
 
     ws.onclose = () => {
       if (this.ws !== ws) return;
       this.ws = null;
+      this.rtc?.close();
+      this.rtc = null;
       this.resetDecoder();
       // Sessions restart on quality changes and backend restarts, which
       // closes the stream; reconnect rather than leave a frozen frame.
@@ -119,56 +199,80 @@ export class DeviceVideoPlayer {
       return;
     }
 
-    this.decoder = new VideoDecoder({
-      output: (frame) => this.handleFrame(frame),
+    const decoder = new VideoDecoder({
+      output: (frame) => {
+        if (this.decoder !== decoder) frame.close();
+        else this.handleFrame(frame);
+      },
       error: (err) => {
+        if (this.decoder !== decoder) return;
         console.error("VideoDecoder error:", err);
+        this.configured = false;
         this.onStatusChange?.("decoder-error");
+        this.acknowledge();
       },
     });
+    this.decoder = decoder;
+    decoder.ondequeue = () => {
+      if (this.decoder === decoder) this.acknowledge();
+    };
+  }
+
+  // Withhold credit during a decoder stall. The server bounds flight
+  // across proxies and keeps the H.264 dependency chain intact.
+  private acknowledge() {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    if (this.decoder?.state === "configured" && this.decoder.decodeQueueSize >= 4) return;
+    while (this.pendingAcks > 0) {
+      this.ws.send("a");
+      this.pendingAcks--;
+    }
   }
 
   private handleVideoMessage(data: ArrayBuffer) {
     const header = parsePacketHeader(data);
-    if (!header) return;
-    const { config: isConfig, key: isKeyFrame, pts } = header;
-
-    // NALU data starts at offset 12
-    const naluData = new Uint8Array(data, 12);
-
-    if (isConfig) {
-      this.parseConfigPacket(naluData);
+    if (!header || !this.decoder) return;
+    const payload = new Uint8Array(data, 12);
+    if (header.config) {
+      this.parseConfigPacket(payload);
+      this.configured = false;
       return;
     }
 
-    if (!this.decoder || this.decoder.state === "closed") return;
-
-    if (!this.configured && this.sps && this.pps) {
-      this.configureDecoder();
-    }
-
-    if (!this.configured) return;
-
+    if (!this.sps || this.sps.length < 4 || !this.pps) return;
+    if (!this.configured && !header.key) return;
     try {
-      const avccData = this.annexBToAVCC(naluData);
-      const chunk = new EncodedVideoChunk({
-        type: isKeyFrame ? "key" : "delta",
-        timestamp: pts,
-        data: avccData,
-      });
-      this.decoder.decode(chunk);
-    } catch (err) {
-      console.debug("decode error:", err);
-    }
+      if (!this.configured) {
+        if (this.decoder.state === "closed") this.initDecoder();
+        const profile = Array.from(this.sps.subarray(1, 4), b => b.toString(16).padStart(2, '0')).join('');
+        // Omitting description selects Annex B. Only keyframes need a
+        // prefix; deltas go straight from the socket to WebCodecs.
+        this.decoder.configure({ codec: 'avc1.' + profile, optimizeForLatency: true });
+        this.configured = true;
+        this.onStatusChange?.("streaming");
+      }
 
-    // FPS counter
-    this.frameCount++;
-    const now = performance.now();
-    if (now - this.lastFpsTime >= 1000) {
-      this._fps = this.frameCount;
-      this.frameCount = 0;
-      this.lastFpsTime = now;
-      this.onFpsUpdate?.(this._fps);
+      let bytes = payload;
+      if (header.key) {
+        const prefix = 8 + this.sps.length + this.pps.length;
+        bytes = new Uint8Array(prefix + payload.length);
+        bytes.set([0, 0, 0, 1]);
+        bytes.set(this.sps, 4);
+        bytes.set([0, 0, 0, 1], 4 + this.sps.length);
+        bytes.set(this.pps, 8 + this.sps.length);
+        bytes.set(payload, prefix);
+      }
+      const chunk: EncodedVideoChunkInit & { transfer: ArrayBuffer[] } = {
+        type: header.key ? "key" : "delta",
+        timestamp: header.pts,
+        data: bytes,
+        transfer: [bytes.buffer],
+      };
+      this.decoder.decode(new EncodedVideoChunk(chunk));
+    } catch (err) {
+      this.configured = false;
+      this.onStatusChange?.("decoder-error");
+      console.debug("decode error:", err);
     }
   }
 
@@ -235,91 +339,49 @@ export class DeviceVideoPlayer {
     return nalus;
   }
 
-  private annexBToAVCC(data: Uint8Array): Uint8Array {
-    const nalus = this.findNALUs(data);
-    if (nalus.length === 0) return data;
-
-    let totalSize = 0;
-    for (const nalu of nalus) {
-      totalSize += 4 + nalu.length;
-    }
-
-    const result = new Uint8Array(totalSize);
-    let offset = 0;
-    for (const nalu of nalus) {
-      result[offset] = (nalu.length >> 24) & 0xff;
-      result[offset + 1] = (nalu.length >> 16) & 0xff;
-      result[offset + 2] = (nalu.length >> 8) & 0xff;
-      result[offset + 3] = nalu.length & 0xff;
-      offset += 4;
-      result.set(nalu, offset);
-      offset += nalu.length;
-    }
-    return result;
-  }
-
-  private configureDecoder() {
-    if (!this.decoder || !this.sps || !this.pps) return;
-
-    const description = this.buildAVCCDescription(this.sps, this.pps);
-
-    // Derive codec string from SPS: avc1.PPCCLL
-    const profile = this.sps[1].toString(16).padStart(2, '0');
-    const compat = this.sps[2].toString(16).padStart(2, '0');
-    const level = this.sps[3].toString(16).padStart(2, '0');
-    const codec = `avc1.${profile}${compat}${level}`;
-
-    try {
-      this.decoder.configure({
-        codec,
-        description: description,
-        optimizeForLatency: true,
-      });
-      this.configured = true;
-      this.onStatusChange?.("streaming");
-    } catch (err) {
-      console.error("Failed to configure decoder:", err);
-      this.onStatusChange?.("decoder-error");
-    }
-  }
-
-  private buildAVCCDescription(sps: Uint8Array, pps: Uint8Array): Uint8Array {
-    const length = 11 + sps.length + pps.length;
-    const buf = new Uint8Array(length);
-    let offset = 0;
-
-    buf[offset++] = 1;
-    buf[offset++] = sps[1];
-    buf[offset++] = sps[2];
-    buf[offset++] = sps[3];
-    buf[offset++] = 0xff;
-
-    buf[offset++] = 0xe1;
-    buf[offset++] = (sps.length >> 8) & 0xff;
-    buf[offset++] = sps.length & 0xff;
-    buf.set(sps, offset);
-    offset += sps.length;
-
-    buf[offset++] = 1;
-    buf[offset++] = (pps.length >> 8) & 0xff;
-    buf[offset++] = pps.length & 0xff;
-    buf.set(pps, offset);
-
-    return buf;
-  }
-
+  // A TCP retransmission can deliver several frames in one refresh.
+  // Decode all references but paint only the newest available picture.
   private handleFrame(frame: VideoFrame) {
-    if (this.canvas.width !== frame.displayWidth || this.canvas.height !== frame.displayHeight) {
-      this.canvas.width = frame.displayWidth;
-      this.canvas.height = frame.displayHeight;
+    this.pendingFrame?.close();
+    this.pendingFrame = frame;
+    if (this.paint !== null) return;
+    this.paint = requestAnimationFrame((now) => {
+      this.paint = null;
+      const frame = this.pendingFrame;
+      this.pendingFrame = null;
+      if (!frame) return;
+      try {
+        this.draw(frame, frame.displayWidth, frame.displayHeight, now);
+      } finally {
+        frame.close();
+      }
+    });
+  }
+
+  private draw(image: CanvasImageSource, width: number, height: number, now: number) {
+    if (this.canvas.width !== width || this.canvas.height !== height) {
+      this.canvas.width = width;
+      this.canvas.height = height;
     }
-    this.ctx.drawImage(frame, 0, 0);
-    frame.close();
+    this.ctx.drawImage(image, 0, 0);
+    if (!this.onFpsUpdate) return;
+    if (!this.lastFpsTime) this.lastFpsTime = now;
+    this.frameCount++;
+    const elapsed = now - this.lastFpsTime;
+    if (elapsed >= 1000) {
+      this._fps = Math.round(this.frameCount * 1000 / elapsed);
+      this.frameCount = 0;
+      this.lastFpsTime = now;
+      this.onFpsUpdate(this._fps);
+    }
   }
 
   disconnect() {
     this.stopped = true;
+    this.generation++;
     this.reconnector.cancel();
+    this.rtc?.close();
+    this.rtc = null;
     const ws = this.ws;
     this.ws = null;
     ws?.close();
@@ -327,6 +389,12 @@ export class DeviceVideoPlayer {
   }
 
   private resetDecoder() {
+    if (this.paint !== null) cancelAnimationFrame(this.paint);
+    this.paint = null;
+    this.pendingFrame?.close();
+    this.pendingFrame = null;
+    this.pendingAcks = 0;
+    this.frameCount = this.lastFpsTime = this._fps = 0;
     if (this.decoder && this.decoder.state !== "closed") {
       try {
         this.decoder.close();

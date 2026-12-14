@@ -17,17 +17,20 @@ import (
 
 // WebSocket limits. Control messages are small JSON, except a clipboard
 // paste (scrcpy caps clipboard text at ~256 KiB, which JSON can inflate);
-// the video socket only ever receives control frames from the client.
+// video clients can also acknowledge delivery with a one-byte message.
 const (
 	maxControlMessage     = 1 << 20
 	maxVideoClientMessage = 4 << 10
-	// videoSendQueue bounds unsent video in the kernel per viewer (~0.25s
-	// at 4 Mbps), so lag shows up as blocked writes the session can react to.
-	videoSendQueue = 128 << 10
+	// Keep the direct TCP path short. Behind a reverse proxy this only
+	// covers the first hop, so also bound outstanding browser deliveries.
+	videoSendQueue = 32 << 10
+	// Enough to pipeline 30 fps over ~200 ms RTT plus a config packet.
+	videoWindow = 8
 )
 
 // DeviceWSHandler handles WebSocket connections for device video/control.
 type DeviceWSHandler struct {
+	RTC           *RTCServer
 	deviceManager *device.Manager
 	logger        *slog.Logger
 	upgrader      ws.Upgrader
@@ -56,7 +59,7 @@ func NewDeviceWSHandler(dm *device.Manager, logger *slog.Logger, allowedOrigins 
 		writeWait:     10 * time.Second,
 		upgrader: ws.Upgrader{
 			ReadBufferSize:  4096,
-			WriteBufferSize: 1024 * 1024, // 1MB for video frames
+			WriteBufferSize: 4096, // server WriteMessage sends large payloads directly
 			CheckOrigin: func(r *http.Request) bool {
 				origin := r.Header.Get("Origin")
 				// Non-browser clients (no Origin header) are gated by JWT auth.
@@ -115,6 +118,16 @@ func (h *DeviceWSHandler) VideoStream(c *gin.Context) {
 	}
 	defer conn.Close()
 
+	// Signaling reuses the authenticated, origin-checked video socket.
+	if c.Query("rtc") == "1" {
+		if h.RTC != nil {
+			if err := h.serveRTC(conn, session, c.Request.Host); err != nil {
+				h.logger.Debug("WebRTC ended", "serial", serial, "error", err)
+			}
+		}
+		return
+	}
+
 	clientID := uuid.New().String()
 	h.logger.Info("video client connected", "serial", serial, "client", clientID)
 
@@ -128,8 +141,19 @@ func (h *DeviceWSHandler) VideoStream(c *gin.Context) {
 	defer close(done)
 	h.keepAlive(conn, done)
 
+	// Opt-in for compatibility with existing WebSocket consumers. Each
+	// binary message (including config) costs one slot until the browser
+	// acknowledges it. Only this viewer stalls when its window is full.
+	var outstanding chan struct{}
+	if c.Query("flow") == "1" {
+		outstanding = make(chan struct{}, videoWindow)
+	}
+
 	// Send stored SPS/PPS config packet first so decoder can initialize
 	if config := session.GetConfigPacket(); config != nil {
+		if outstanding != nil {
+			outstanding <- struct{}{}
+		}
 		if err := h.write(conn, ws.BinaryMessage, config); err != nil {
 			h.logger.Error("failed to send config packet", "error", err)
 			return
@@ -148,15 +172,43 @@ func (h *DeviceWSHandler) VideoStream(c *gin.Context) {
 	go func() {
 		defer close(gone)
 		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
+			kind, data, err := conn.ReadMessage()
+			if err != nil {
 				return
+			}
+			if kind == ws.TextMessage && string(data) == "a" {
+				select {
+				case <-outstanding:
+				default: // no credit for unsolicited acknowledgements
+				}
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(h.pongWait))
 		}
 	}()
 
 	for {
+		// Stop draining videoCh while blocked. Its bounded, keyframe-aware
+		// queue discards stale deltas and requests a fresh picture on overflow.
+		if len(outstanding) == videoWindow {
+			timer := time.NewTimer(h.writeWait)
+			select {
+			case <-gone:
+				timer.Stop()
+				return
+			case <-session.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+				return
+			case outstanding <- struct{}{}:
+				timer.Stop()
+			}
+		} else if outstanding != nil {
+			outstanding <- struct{}{}
+		}
 		select {
+		case <-session.Done():
+			return
 		case <-gone:
 			h.logger.Debug("video client disconnected", "serial", serial, "client", clientID)
 			return
@@ -230,6 +282,10 @@ func (h *DeviceWSHandler) ControlStream(c *gin.Context) {
 		for {
 			select {
 			case <-done:
+				return
+			case <-session.Done():
+				// Wake the blocked reader so input reconnects to the new encoder.
+				conn.Close()
 				return
 			case text, ok := <-clipCh:
 				if !ok {

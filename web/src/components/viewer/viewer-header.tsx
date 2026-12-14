@@ -3,7 +3,7 @@
 import type { ReactNode } from 'react';
 import Link from 'next/link';
 import { ArrowLeft, ArrowRight } from 'lucide-react';
-import { StatusChip } from '@/components/ui';
+import { Button, StatusChip } from '@/components/ui';
 import { streamStatus, type StatusView } from '@/lib/device-status';
 import { videoView, type ViewerLive } from './viewer-status';
 
@@ -67,10 +67,13 @@ export function ViewerHeader({ name, serial, live, internet, children }: ViewerH
               Phone
             </span>
           )}
-          <p className="font-mono text-[11px] uppercase tracking-wide text-vx-fg-label">
-            Details: video {live.video} · control {live.control}
-            {live.fps > 0 ? ` · ${live.fps} fps` : ''}
-          </p>
+          {live.video === 'streaming' && (
+            <p className="font-mono text-[11px] uppercase tracking-wide text-vx-fg-label">
+              {live.transport}
+              {live.fps > 0 ? ` · ${live.fps} fps` : ''}
+            </p>
+          )}
+          {live.retryRTC && <Button size="sm" onClick={live.retryRTC}>Retry WebRTC</Button>}
         </div>
       )}
     </header>

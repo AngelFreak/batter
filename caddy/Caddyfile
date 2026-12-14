@@ -22,6 +22,18 @@ https:// {
 		on_demand
 	}
 
+	# Batter is an authenticated device-control UI. Prevent embedding and
+	# reduce the browser attack surface without blocking Next.js inline
+	# bootstrap data or the WebSocket-based viewer.
+	header {
+		Content-Security-Policy "frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+		Permissions-Policy "camera=(), geolocation=(), microphone=()"
+		Referrer-Policy "no-referrer"
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+	}
+
 	handle /ca.crt {
 		root * /data/caddy/pki/authorities/local
 		rewrite * /root.crt

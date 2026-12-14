@@ -23,11 +23,23 @@ code against `internal/device/scrcpytest` or `test/fakeadb`, over loopback.
 | Browser header decode (session/config/key/delta, PTS mask) | `scrcpy-packet.test.ts`; `device-audio.test.ts` decodes through the real player | unit |
 | Real scrcpy-server 5.0: handshake, decode, touch/text/keys/scroll, rotation + touch after it, audio, thumbnail tier, two viewers | **not automated.** Run by hand 2026-10-06 against an emulator through the API/WebSockets; see `plans/progress/2026-10-06-scrcpy-5.md` | emulator (by hand) |
 | Device viewer page in a browser (canvas, input mapping, thumbnails grid) | **not automated.** Seen 2026-10-13 by hand in headless Chromium (Playwright build 1243, which decodes H.264): the Pixel 8a and Galaxy A06 render live under 5.0.1, and control connects. The thumbnails grid was not looked at. The page overflows at 390px wide (sidebar doesn't collapse), which is an existing problem | Chrome + phone |
-| Server jar integrity | Dockerfile `sha256sum -c` against upstream's signed SUMS | `docker build` |
+| Phone server build | `scripts/scrcpy/build.sh` verifies SHA-256 on all three input archives, applies the patch and checks the output archive | `make scrcpy-server` or `docker build --target scrcpy-builder .` |
 
 Mutation-checked 2026-10-06. Reverting each of these fails at least one row above:
 the flag bits, the per-event size read, session-packet consumption, the audio
 session guard, the handshake check, and the browser parser bits.
+
+## Remote video
+
+| Behavior | Evidence | Rig |
+|---|---|---|
+| ICE-lite negotiation and H.264 delivery over UDP | `TestWebRTCLoopback` | fake phone and Pion receiver |
+| VPN packet size budget, SPS/PPS and frame timing | `TestVideoRTPPacketization` | unit |
+| Loss, recovery, stock-server compatibility, live updates and uninterrupted subscribers | `TestLinkHealth`, `TestAdaptVideoRatePreservesCeilingAndOtherViewers` | unit and fake phone |
+| WebSocket queue under a throughput dip | `TestMobileVideoThroughputDip` | fake phone |
+| Live target display, UDP timeout, retry and session restart | `device-video.test.ts` | simulated browser |
+| Interval counters, idle screens and stalled decoders | `rtc-video.test.ts` | unit |
+| Real 4G latency, NetBird route and device encoder behavior | [Remote viewing checks](../DEPLOY.md#verify-playback-and-read-the-header) | phone and remote browser |
 
 ## Navigation buttons (viewer and multiplexer)
 

@@ -93,8 +93,18 @@ func main() {
 	// Initialize JWT manager
 	jwtManager := auth.NewJWTManager(cfg.JWTSecret, cfg.JWTExpirySecs)
 
+	// UDP is optional. A failed bind must not prevent WebSocket viewing.
+	rtc, err := handlers.ListenRTC(cfg.RTCPort, cfg.RTCIP)
+	if err != nil {
+		logger.Warn("WebRTC unavailable, using WebSocket video", "error", err)
+	} else if rtc != nil {
+		defer rtc.Close()
+		logger.Info("WebRTC listening", "udp_port", cfg.RTCPort)
+	}
+
 	// Set up router
 	routerCfg := api.RouterConfig{
+		RTC:            rtc,
 		DeviceManager:  dm,
 		DB:             db,
 		JWTManager:     jwtManager,

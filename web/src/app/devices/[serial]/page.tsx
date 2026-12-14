@@ -31,7 +31,7 @@ export default function DeviceDetailPage() {
   const [loading, setLoading] = useState(true);
   const [slow, setSlow] = useState(false);
   const [error, setError] = useState('');
-  const [quality, setQuality] = useState<VideoQuality>('medium');
+  const [quality, setQuality] = useState<VideoQuality>('mobile');
   const [changingQuality, setChangingQuality] = useState(false);
   // A restarted phone can't be controlled until it's reconnected over USB;
   // the steps stay up until it's back, then the session starts.
@@ -48,38 +48,42 @@ export default function DeviceDetailPage() {
   }, [router]);
 
   useEffect(() => {
+    let cancelled = false;
+    let joined = false;
+    const leave = () => downgradeSession(serial).catch(() => {});
     const init = async () => {
       setLoading(true);
       setError('');
       try {
         const d = await getDevice(serial);
+        if (cancelled) return;
         setDevice(d);
         if (networkState(d) === 'needs-reprovision') {
           setReconnecting(true);
           return;
         }
 
-        // Auto-start and upgrade session for full-quality viewing
-        if (!d.has_session) {
-          await startSession(serial);
+        // Upgrade also starts a cold session. Open the sockets as soon as
+        // it succeeds, without waiting another round trip for device info.
+        const session = await upgradeAtStoredQuality(serial, upgradeSession);
+        if (cancelled) {
+          void leave();
+          return;
         }
-        await upgradeAtStoredQuality(serial, upgradeSession);
-
-        // Refresh device info
-        const updated = await getDevice(serial);
-        setDevice(updated);
+        joined = true;
+        setDevice({ ...d, has_session: true, session_tier: 'full', session_quality: session.quality });
       } catch (err) {
-        setError(errorMessage(err, 'start the session'));
+        if (!cancelled) setError(errorMessage(err, 'start the session'));
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
 
     init();
 
     return () => {
-      // Downgrade session when leaving the page
-      downgradeSession(serial).catch(() => {});
+      cancelled = true;
+      if (joined) void leave();
     };
   }, [serial, attempt]);
 
@@ -103,10 +107,21 @@ export default function DeviceDetailPage() {
   // The session is shared, so someone else may change its level; keep the
   // shown level current. A background poll stays quiet when it fails.
   useEffect(() => {
+    let cancelled = false;
+    let missing = false;
     const t = setInterval(() => {
-      getDevice(serial).then(setDevice).catch(() => {});
+      getDevice(serial).then((next) => {
+        if (cancelled) return;
+        // The encoder briefly disappears during manual quality changes. Keep
+        // the player mounted so its reconnect and fallback can complete.
+        if (next.has_session || missing) setDevice(next);
+        missing = !next.has_session;
+      }).catch(() => {});
     }, 5000);
-    return () => clearInterval(t);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+    };
   }, [serial]);
 
   const name = device ? displayName(device) : serial;
@@ -130,7 +145,7 @@ export default function DeviceDetailPage() {
   // The stream drops when the backend restarts (sessions don't survive it).
   // Start a fresh session before the viewer reconnects; this is a no-op on
   // the server if the session is still alive.
-  const ensureSession = useCallback(() => startSession(serial), [serial]);
+  const ensureSession = useCallback(() => startSession(serial, undefined, undefined, storedQuality()), [serial]);
 
   // A failure shows as a toast and leaves the session as it was.
   const handleStop = async () => {

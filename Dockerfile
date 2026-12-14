@@ -1,5 +1,5 @@
 # Stage 1: Build Go backend
-FROM golang:1.24-alpine AS go-builder
+FROM golang:1.26-alpine AS go-builder
 RUN apk add --no-cache git
 WORKDIR /app
 COPY go.mod go.sum ./
@@ -16,17 +16,13 @@ COPY web/ .
 ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 
-# Stage 3: Download scrcpy-server
-FROM alpine:3.20 AS scrcpy-downloader
-# The server runs on the phones, so it is pinned by hash: the SHA-256 from
-# upstream's signed SHA256SUMS.txt for this version. Change both together;
-# the version must also match device.ServerVersion (internal/device).
-ARG SCRCPY_VERSION=5.0.1
-ARG SCRCPY_SERVER_SHA256=764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536
-RUN apk add --no-cache wget
-RUN wget -q -O /scrcpy-server \
-    "https://github.com/Genymobile/scrcpy/releases/download/v${SCRCPY_VERSION}/scrcpy-server-v${SCRCPY_VERSION}" \
-    && echo "${SCRCPY_SERVER_SHA256}  /scrcpy-server" | sha256sum -c -
+# Stage 3: build the modified Android server. The SDK's aidl executable
+# needs Linux x86_64. The resulting DEX runs on all phone architectures.
+FROM --platform=linux/amd64 eclipse-temurin:21-jdk-jammy AS scrcpy-builder
+RUN apt-get update && apt-get install -y --no-install-recommends curl patch unzip
+WORKDIR /build
+COPY scripts/scrcpy/ ./
+RUN bash build.sh /scrcpy-server
 
 # Stage 4: Production image
 FROM alpine:3.20
@@ -45,7 +41,7 @@ COPY --from=web-builder /app/.next/static /app/web/.next/static
 COPY --from=web-builder /app/public /app/web/public
 
 # Copy scrcpy-server
-COPY --from=scrcpy-downloader /scrcpy-server /usr/local/share/scrcpy/scrcpy-server
+COPY --from=scrcpy-builder /scrcpy-server /usr/local/share/scrcpy/scrcpy-server
 
 # Create data directory
 RUN mkdir -p /app/data

@@ -1,3 +1,4 @@
+import type { VideoQuality } from './video-quality';
 import { getToken, getRefreshToken, setAuth, clearAuth } from './auth';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || '';
@@ -113,7 +114,7 @@ export interface DeviceInfo {
   height?: number;
   session_tier?: 'thumbnail' | 'full';
   // Bitrate level of the full-quality session, shared by all its viewers.
-  session_quality?: 'low' | 'medium' | 'high';
+  session_quality?: VideoQuality;
   last_seen_at?: string;
   // Set when the phone has internet: only through this VPN profile.
   vpn_profile_id?: string;
@@ -179,10 +180,10 @@ export async function getDevice(serial: string): Promise<DeviceInfo> {
   return res.json();
 }
 
-export async function startSession(serial: string, maxSize?: number, maxFps?: number) {
+export async function startSession(serial: string, maxSize?: number, maxFps?: number, quality?: VideoQuality) {
   const res = await fetchWithAuth(`/api/v1/devices/${encodeURIComponent(serial)}/session/start`, {
     method: 'POST',
-    body: JSON.stringify({ max_size: maxSize, max_fps: maxFps }),
+    body: JSON.stringify({ max_size: maxSize, max_fps: maxFps, quality }),
   });
   if (!res.ok) {
     const err = await res.json();
@@ -204,8 +205,8 @@ export async function stopSession(serial: string) {
 // change marks a viewer already watching that only switches level.
 export async function upgradeSession(
   serial: string,
-  opts: { quality?: 'low' | 'medium' | 'high'; change?: boolean } = {},
-): Promise<{ session_tier: string; quality?: 'low' | 'medium' | 'high' }> {
+  opts: { quality?: VideoQuality; change?: boolean } = {},
+): Promise<{ session_tier: string; quality?: VideoQuality }> {
   const res = await fetchWithAuth(`/api/v1/devices/${encodeURIComponent(serial)}/session/upgrade`, {
     method: 'POST',
     body: JSON.stringify(opts),

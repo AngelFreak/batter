@@ -7,6 +7,7 @@
 
 export const KNOWN_API_ERRORS: ReadonlySet<string> = new Set([
   "access grant not found",
+  "account disabled or unavailable",
   "account is disabled",
   "APK file is required",
   "authorization header required",

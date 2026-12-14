@@ -12,7 +12,9 @@ configuration file is needed for a standard install.
 - Android phones with **USB debugging** enabled:
   1. **Settings → About phone** → tap **Build number** 7 times.
   2. **Settings → System → Developer options** → turn on **USB debugging**.
-- Ports 80 and 443 free on the box (Batter serves HTTPS itself).
+- Free TCP ports 80 and 443 for Caddy and UDP 8189 for WebRTC. If another
+  service uses UDP 8189, choose an unused `BATTER_RTC_PORT` before starting
+  Compose. See [remote viewing](#remote-viewers-on-slow-links).
 
 **Don't run `adb` on the box itself.** Batter runs its own `adb` inside the
 container, and only one `adb` can hold a USB phone at a time. If `adb` is
@@ -23,17 +25,17 @@ installed on the host, run `adb kill-server` and don't start it again.
 ```bash
 git clone https://github.com/AngelFreak/batter.git
 cd batter
-docker compose up -d
+docker compose config --quiet
+docker compose up -d --build
 ```
 
-The first build takes a few minutes. When it's done, check both containers are
-healthy:
+The first build takes a few minutes. Check the three services when it finishes.
 
 ```bash
 docker compose ps
 ```
 
-You should see `postgres` and `batter` with status `healthy` (allow ~30 s).
+Wait for `postgres` and `batter` to show `healthy` and check that `caddy` is running.
 
 ## 3. Create the admin account — do this straight away
 
@@ -101,9 +103,10 @@ The authority's key stays on the box (in the `caddy_data` volume) and is kept
 across updates, so this is a one-time step per computer.
 
 Ports 3000 (the web app) and 8080 (the API) are plain HTTP and only reachable
-from the box itself; everything else goes through HTTPS on port 443 (port 80
-redirects to it). Caddy sends API and live-video requests straight to port
-8080 and the rest to 3000.
+from the box itself. Caddy serves HTTPS on port 443 and redirects port 80.
+It forwards API requests and WebSockets to port 8080 and the UI to 3000.
+[WebRTC video](#remote-viewers-on-slow-links) uses a separate encrypted
+UDP connection to the box on port 8189.
 
 ## 7. Phone network (ethernet)
 
@@ -354,11 +357,12 @@ docker compose up -d --build
 Database changes are applied automatically when the new version starts. Users
 stay logged in; open live views reconnect by themselves within a few seconds.
 
-The scrcpy-server that runs on the phones is part of the image, and Batter only
-works with the version it was built for (currently 5.0.1). Don't set
-`SCRCPY_VERSION` in `.env` unless you also rebuild with a matching server. A
-mismatch shows up as "unexpected first video packet" in the logs, and live view
-won't start.
+The image builds scrcpy-server 5.0.1 with Batter’s [live encoder controls](../scripts/scrcpy/live-rate.patch).
+The first build needs access to GitHub and Google’s Android SDK downloads.
+The SDK build tools run on Linux x86_64, so ARM builders need amd64 emulation.
+Batter sends the server to each phone over ADB when the session starts.
+No manual phone installation or version override is needed. Keep the
+server and backend versions matched when building outside Docker.
 
 ### Backups
 
@@ -394,20 +398,126 @@ full list. The ones you might touch:
 |---|---|---|
 | `BATTER_PORT` | `127.0.0.1:3000` | Only for direct plain-HTTP access to the app port. |
 | `BATTER_API_PORT` | `8080` | If port 8080 is already taken on the box (it is bound on 127.0.0.1 only). |
+| `BATTER_RTC_PORT` | `8189` | UDP port for WebRTC. Compose publishes the same port on the host. |
+| `BATTER_RTC_IP` | automatic | Set to the box's NetBird IPv4 address when using a DNS name through Docker. |
 | `LOG_LEVEL` | `info` | `debug` when troubleshooting. |
 | `ALLOWED_ORIGINS` | same host only | Only if the UI is served from another domain. |
 
 ### Remote viewers on slow links
 
-Live video is latency-first: a viewer whose connection can't keep up skips
-ahead to the newest picture instead of falling behind. For that to work over
-slow or relayed links (e.g. NetBird via a relay), also stop the box's kernel
-from queueing seconds of video per connection. Run once on the box (it
-persists across reboots):
+For 4G, start with one phone in the focused viewer and **Quality → Mobile**.
+NetBird carries the connection between the viewer and the server. You can
+test this with a USB phone before configuring a phone LAN or WireGuard exit.
+
+#### Configure the server
+
+| From the viewer to the server | Purpose |
+|---|---|
+| TCP 443 | HTTPS, WebRTC signaling, control, audio and fallback video |
+| UDP 8189, or your `BATTER_RTC_PORT` | Encrypted WebRTC video and receiver feedback |
+| TCP 80, optional for viewers | Redirects HTTP requests to HTTPS |
+
+Allow the required traffic between the viewer and the server in NetBird.
+The supplied Compose file publishes UDP on all host interfaces. Restrict
+access to intended networks. No public router port forward or external
+STUN/TURN service is needed.
+
+**Using an IPv4 URL** — Open `https://<server-netbird-ip>`. Leave
+`BATTER_RTC_IP` unset so the server advertises the IP in the request.
+
+**Using a DNS name through Docker** — Edit the existing `.env` in the
+repository root, or create one. Replace the example address with the
+server's NetBird IPv4 address. This setting overrides automatic detection
+for every viewer, including LAN viewers.
+
+```dotenv
+BATTER_RTC_IP=100.80.12.34
+BATTER_RTC_PORT=8189
+```
+
+The IP setting controls the address sent to browsers. The port setting
+controls both the container listener and the published UDP port. After a
+change, recreate the app service from the repository root.
 
 ```bash
-echo "net.ipv4.tcp_notsent_lowat = 131072" | sudo tee /etc/sysctl.d/90-batter-latency.conf && sudo sysctl -p /etc/sysctl.d/90-batter-latency.conf
+docker compose config --quiet
+docker compose up -d --build batter
+docker compose ps
+docker compose port --protocol udp batter 8189
+docker compose logs --tail=100 batter | grep -E 'WebRTC|live video|video rate update'
 ```
+
+Substitute your configured port for 8189. Expect a published UDP port and
+a `WebRTC listening` startup message. These confirm the server setup.
+Verify the complete path from a remote browser next.
+
+#### Verify playback and read the header
+
+1. Open a phone card from the remote computer and scroll for 10–15 seconds.
+   Look for **WebRTC**. Dashboard tiles, multi-view and the multiplexer use
+   WebSocket video by design.
+2. Watch the measurements while the screen changes. The WebRTC viewer samples
+   [browser statistics](https://www.w3.org/TR/webrtc-stats/) about every two
+   seconds while the tab is visible. Some browsers omit individual fields.
+
+   | Measurement | How to read it |
+   |---|---|
+   | Target | Initial bitrate or latest target accepted by the phone. The selected quality is its ceiling. |
+   | Received | Video payload in kbps over the latest interval. A still phone can send almost nothing. Allow extra capacity for audio, keyframes and the VPN. |
+   | RTT | Round-trip time on the selected WebRTC path. Actual tap-to-screen time also includes phone processing, encoding, decoding and display. |
+   | Loss | Estimated percentage of missing packets in the latest interval. Look for repeated loss while scrolling. |
+   | Jitter | Variation in video packet arrival times, in milliseconds. |
+   | FPS | Recent frames painted on the canvas per second during motion. The last reading may remain visible on a still screen. |
+
+3. Compare the same gesture on Wi-Fi and 4G with the same quality selected.
+   Run `netbird status -d` on a peer and check the connection to the other
+   peer using the [NetBird troubleshooting guide](https://docs.netbird.io/help/troubleshooting-client).
+   The viewer's **WebRTC** label alone cannot tell you whether NetBird
+   has a direct or relayed path.
+
+#### Recovery and bandwidth
+
+The browser remembers your quality choice. [Mobile](../README.md#netbird-and-4g)
+targets 0.8 Mbps at up to 768 pixels on the long edge and 30 fps. Use Low
+for sharper text when the connection has headroom. All viewers of one phone
+share the encoder. A manual quality change restarts it for everyone.
+
+Automatic changes use the running encoder and keep video, control and
+audio connected. They preserve the resolution and frame rate limits.
+Only a single focused WebRTC viewer with no other video subscribers can
+trigger changes. Close extra tabs and dashboard previews for that phone
+when testing.
+
+- Three consecutive active receiver reports with about 4% loss or more can
+  lower the target one step, no more often than every three seconds.
+- Recovery takes at least 12 consecutive active reports with very low loss
+  and jitter below 30 ms, and at least 15 seconds since the last step.
+  Idle reports interrupt the streak. The browser's two-second measurement
+  display is separate from this feedback.
+- The steps are 0.4, 0.8, 1.5, 2.5, 4, 6 and 8 Mbps, capped at your saved
+  quality. On Mobile, look for a change from 800 to 400 kbps and back.
+
+To check support, start a session and look for `live video rate control available`
+in the logs. Watch for `live video target updated` during sustained loss and
+recovery. Keep scrolling and check that input and audio continue during the
+change. The target records a successful encoder request. Actual throughput
+depends on the screen content and the phone’s codec. Stock scrcpy-server
+5.0.1 runs at a fixed target. If a codec rejects a request, Batter retains
+the last accepted target.
+
+If WebRTC cannot start within four seconds, disconnects for two seconds or
+keeps receiving packets without decoding frames for three busy samples,
+Batter falls back to **WebSocket**. A still screen alone does not trigger
+the decoder check. WebSocket video uses browser acknowledgments to limit
+queued frames through Caddy. Audio and input keep their own connections.
+
+On a supported browser, press **Retry WebRTC** in the header after fixing
+connectivity. The WebSocket video stays open until the first WebRTC picture
+arrives. A failed retry leaves the working stream in place.
+
+Mute audio to stop receiving audio payloads. Each active thumbnail targets
+0.25 Mbps at 5 fps unless another viewer has already opened the phone at
+full quality. The dashboard pauses distant tiles and hidden tabs.
 
 ## 10. Troubleshooting
 
@@ -415,6 +525,10 @@ echo "net.ipv4.tcp_notsent_lowat = 131072" | sudo tee /etc/sysctl.d/90-batter-la
 |---|---|
 | **Scan for devices** finds nothing | Check the phone shows the USB debugging prompt and tap **Allow**. Make sure no `adb` runs on the host (`adb kill-server`). Re-plug the cable, wait a few seconds, scan again. |
 | Phone shows as **unauthorized** | Unlock the phone and accept the **Allow USB debugging?** prompt. |
+| HTTPS works but the focused viewer shows **WebSocket** | Check the [UDP port and advertised IPv4 address](#configure-the-server). Try opening the NetBird IP directly with `BATTER_RTC_IP` unset. After correcting the path, select **Retry WebRTC**. |
+| **Retry WebRTC** is missing | The button appears during WebSocket playback in a focused viewer with WebRTC and video frame callback support. Try a current Chrome browser over HTTPS. |
+| Compose reports a UDP port conflict | Set `BATTER_RTC_PORT` to an unused port, allow that UDP port through NetBird and recreate the service. |
+| Target stays high during sustained loss | Check for **WebRTC**, close other views of that phone and look for `video rate update rejected` in `docker compose logs batter`. Select Mobile manually if needed. |
 | Video stays on "connecting" | Check `docker compose logs batter` for scrcpy errors, and that the phone is still listed by **Scan for devices**. |
 | Live view says **needs-https** | You opened `http://…:3000`; use `https://<box-ip>` instead. |
 | Certificate warning every time | Trust `https://<box-ip>/ca.crt` as in step 6, then restart the browser. |
