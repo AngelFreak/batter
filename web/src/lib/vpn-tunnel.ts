@@ -55,6 +55,19 @@ export function newerHandshake(p: Profile): boolean {
   return false;
 }
 
+/**
+ * A down profile where some, but not all, down peers have handshaken since
+ * the check: partly back, pending confirmation. Neither "all down" nor
+ * "being checked" would be true.
+ */
+export function partlyRenewed(p: Profile): boolean {
+  const t = p.tunnel;
+  if (!t || !p.status || t.state !== 'down') return false;
+  const down = t.peers.filter((peer) => peer.state === 'down');
+  const n = down.filter((peer) => renewed(p, peer)).length;
+  return n > 0 && n < down.length;
+}
+
 /** "3m ago", "2h ago", or a date for anything older than a day. */
 export function ago(iso: string, now: number): string {
   const secs = Math.max(0, Math.round((now - new Date(iso).getTime()) / 1000));
@@ -87,6 +100,9 @@ export function tunnelView(p: Profile, now: number): StatusView {
   }
   if (newerHandshake(p)) {
     return v('New handshake; checking…', 'muted', 'ring', 'confirming', 'A handshake came in after the last check; the next check confirms it.');
+  }
+  if (partlyRenewed(p)) {
+    return v('Partly back; checking…', 'warn', 'triangle', 'partly_back', "Some peers handshook after the last check; others still aren't answering. The next check confirms which.");
   }
   return current;
 }
@@ -136,6 +152,9 @@ export function tunnelBanner(p: Profile, now: number): string | null {
   }
   // A handshake newer than the check: the header says it's being checked.
   if (newerHandshake(p)) return null;
+  if (partlyRenewed(p)) {
+    return `Its ${phones(p.devices)} no internet until the next check confirms otherwise. Some peers handshook after the last check, but others still aren't answering; check the VPN server for those.`;
+  }
   if (t.state === 'degraded') {
     return "Some of this profile's peers aren't answering, so its phones may lose part of their traffic.";
   }

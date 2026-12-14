@@ -146,12 +146,12 @@ WireGuard, two throwaway WireGuard servers.
 |---|---|---|
 | VPN page header chip per state; never "Tunnel up" without a handshake | `vpn-tunnel.test.ts` (every state; the prod case of an UP interface with a 10-day-old handshake) | unit |
 | VPN page banner: phones, since when, what to do; none for apply_failed | `vpn-tunnel.test.ts` | unit |
-| Stale health says "Not checked since", decided by the server's clock; a handshake newer than the check reads "checking", judged per peer, never beside "no handshake"; texts claim only what was observed | `vpn-tunnel.test.ts` | unit |
+| Stale health says "Not checked since", decided by the server's clock; a handshake newer than the check reads "checking", judged per peer, never beside "no handshake"; some dead peers back reads "Partly back; checking…"; texts claim only what was observed | `vpn-tunnel.test.ts` | unit |
 | "No internet: VPN down" chip, independent of device status | `device-status.test.ts` (streaming and disconnected phones) | unit |
 | Dashboard Attention includes vpn_down; streaming count unchanged | `dashboard-filter.test.ts` | unit |
 | The VPN page, device card, Attention filter and viewer in a browser | See the progress notes for screenshots and the rig used | Chrome |
 
-Mutation-checked 2026-12-14: 25 mutations of the production code, plus 22 of the
+Mutation-checked 2026-12-14: 25 mutations of the production code, plus 24 of the
 code-review fixes, listed with their results in the progress notes. Every one fails
 at least one row above.
 

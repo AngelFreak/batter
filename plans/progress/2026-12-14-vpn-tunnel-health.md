@@ -255,6 +255,20 @@ Mutation check (the tree diff was identical before and after):
 | any peer renewing clears down | killed: 1 web test fails |
 | idle ignores renewed peers | killed: 1 web test fails |
 
+### Round 4 (2026-12-14)
+
+Codex reviewed `6a550cc` and the whole branch diff
+(`plans/reviews/2026-12-14-vpn-tunnel-health-codex-code-r4.md`): **APPROVE WITH
+CHANGES**. Findings 13 and 14 are resolved, and no other merge blockers were found
+except one:
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| 15 (med) | On a down profile with two dead peers, after one handshook the header still said "No handshake yet" and the banner "never had an answer" | A down profile where some, but not all, down peers have handshaken since the check reads "⚠ Partly back; checking…". It keeps the warning, and its banner says the others still aren't answering | `vpn-tunnel.test.ts` "one of two down peers back" |
+
+Mutations: making `partlyRenewed` always false, and making the banner ignore it.
+Both were killed (1 web test fails each).
+
 #### Re-runs after the fixes
 
 - **`test/vpnit`** on `7ace1a4` (round-1 fixes): **PASS** in 484 s, every subtest.

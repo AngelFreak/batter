@@ -115,6 +115,33 @@ test('a newer handshake is judged per peer', () => {
   assert.equal(tunnelView(idle, now).label, 'New handshake; checking…');
 });
 
+test('one of two down peers back: partly back, not "never had an answer"', () => {
+  const fresh = new Date(now - 2000).toISOString();
+  const p = {
+    ...profile({
+      state: 'down',
+      reason: 'no_handshake',
+      peers: [
+        { public_key: 'A', state: 'down' },
+        { public_key: 'B', state: 'down' },
+      ],
+    }),
+    status: {
+      up: true,
+      peers: [
+        { public_key: 'A', latest_handshake: fresh, rx_bytes: 92, tx_bytes: 600 },
+        { public_key: 'B', rx_bytes: 0, tx_bytes: 600 },
+      ],
+    },
+  };
+  const v = tunnelView(p, now);
+  assert.equal(v.label, 'Partly back; checking…');
+  assert.equal(v.tone, 'warn', "B's outage keeps the warning");
+  const b = tunnelBanner(p, now) ?? '';
+  assert.doesNotMatch(b, /never had an answer/);
+  assert.match(b, /others still aren't answering/);
+});
+
 test('idle text says which peers are idle', () => {
   const mixed = profile({ state: 'idle', peers: [{ public_key: 'A', state: 'up' }, { public_key: 'B', state: 'idle' }] });
   assert.match(tunnelView(mixed, now).hint, /^Some peers are answering/);
