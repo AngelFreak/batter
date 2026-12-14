@@ -18,9 +18,9 @@ test('the stored level is sent on upgrade', async () => {
   assert.deepEqual(calls, [['S1', { quality: 'high' }]]);
 });
 
-test('defaults to medium when nothing (or junk) is stored', () => {
-  assert.equal(storedQuality(memoryStorage()), 'medium');
-  assert.equal(storedQuality(memoryStorage({ [QUALITY_KEY]: 'ultra' })), 'medium');
+test('defaults to mobile when nothing (or junk) is stored', () => {
+  assert.equal(storedQuality(memoryStorage()), 'mobile');
+  assert.equal(storedQuality(memoryStorage({ [QUALITY_KEY]: 'ultra' })), 'mobile');
 });
 
 test('unavailable storage falls back instead of throwing', () => {
@@ -28,7 +28,7 @@ test('unavailable storage falls back instead of throwing', () => {
     getItem: () => { throw new Error('denied'); },
     setItem: () => { throw new Error('denied'); },
   };
-  assert.equal(storedQuality(broken), 'medium');
+  assert.equal(storedQuality(broken), 'mobile');
   assert.doesNotThrow(() => storeQuality('low', broken));
 });
 

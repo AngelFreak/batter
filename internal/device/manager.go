@@ -322,7 +322,10 @@ func (m *Manager) StopSession(serial string) error {
 // RestartSession stops any existing session and starts a fresh one.
 func (m *Manager) RestartSession(ctx context.Context, serial string, opts SessionOptions) (*Session, error) {
 	defer m.lockDevice(serial)()
+	return m.restartSessionLocked(ctx, serial, opts)
+}
 
+func (m *Manager) restartSessionLocked(ctx context.Context, serial string, opts SessionOptions) (*Session, error) {
 	if s := m.detachSession(serial); s != nil {
 		s.Close()
 	}
@@ -337,24 +340,29 @@ func (m *Manager) RestartSession(ctx context.Context, serial string, opts Sessio
 // level is already counted). A full session already at q is reused;
 // otherwise it restarts at q, for everyone watching (one shared session).
 func (m *Manager) UpgradeSession(ctx context.Context, serial string, q Quality, rejoin bool) (*Session, error) {
-	m.mu.Lock()
+	defer m.lockDevice(serial)()
+	m.mu.RLock()
 	currentTier, currentQuality := m.sessionTiers[serial], m.sessionQuality[serial]
+	s := m.sessions[serial]
+	m.mu.RUnlock()
+
+	var err error
+	switch {
+	case s == nil:
+		// A cold open needs neither a temporary session nor a teardown delay.
+		s, err = m.startSessionLocked(serial, FullOptions(q))
+	case !s.IsAlive() || currentTier != TierFull || currentQuality != q:
+		s, err = m.restartSessionLocked(ctx, serial, FullOptions(q))
+	}
+	if err != nil {
+		return nil, err
+	}
 	if !rejoin {
+		m.mu.Lock()
 		m.fullViewers[serial]++
+		m.mu.Unlock()
 	}
-	count := m.fullViewers[serial]
-	m.mu.Unlock()
-
-	m.logger.Info("upgrade requested", "serial", serial, "current_tier", currentTier,
-		"current_quality", currentQuality, "quality", q, "full_viewers", count)
-
-	if currentTier == TierFull && currentQuality == q {
-		if s := m.GetSession(serial); s != nil {
-			return s, nil
-		}
-	}
-
-	return m.RestartSession(ctx, serial, FullOptions(q))
+	return s, nil
 }
 
 // GetSessionQuality returns the full-quality session's level, or "" when
@@ -371,6 +379,7 @@ func (m *Manager) GetSessionQuality(serial string) Quality {
 // DowngradeSession decrements the full-viewer reference count.
 // When count reaches 0, switches back to thumbnail quality.
 func (m *Manager) DowngradeSession(ctx context.Context, serial string) (*Session, error) {
+	defer m.lockDevice(serial)()
 	m.mu.Lock()
 	m.fullViewers[serial]--
 	if m.fullViewers[serial] < 0 {
@@ -389,7 +398,10 @@ func (m *Manager) DowngradeSession(ctx context.Context, serial string) (*Session
 		}
 	}
 
-	return m.RestartSession(ctx, serial, TierOptions(TierThumbnail))
+	if m.GetSession(serial) == nil {
+		return nil, fmt.Errorf("no active session for %s", serial)
+	}
+	return m.restartSessionLocked(ctx, serial, TierOptions(TierThumbnail))
 }
 
 // GetSessionTier returns the current tier for a device session.
@@ -554,4 +566,19 @@ func (m *Manager) ValidateDevice(ctx context.Context, serial string) (string, er
 // GetDeviceProperties retrieves device properties via ADB shell getprop.
 func (m *Manager) GetDeviceProperties(ctx context.Context, serial string) (map[string]string, error) {
 	return m.adb.GetProperties(ctx, serial)
+}
+
+// AdaptVideoRate changes the shared encoder only while the reporting peer
+// is still the sole viewer. Serialize with joins and explicit quality changes.
+func (m *Manager) AdaptVideoRate(ctx context.Context, s *Session, down bool) error {
+	serial := s.Serial
+	defer m.lockDevice(serial)()
+	m.mu.RLock()
+	ceiling := m.sessionQuality[serial]
+	eligible := m.sessions[serial] == s && m.sessionTiers[serial] == TierFull && m.fullViewers[serial] == 1
+	m.mu.RUnlock()
+	if !eligible || !s.IsAlive() || s.VideoSubscribers() != 1 || ctx.Err() != nil {
+		return nil
+	}
+	return s.requestVideoRate(ceiling, down)
 }

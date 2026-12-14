@@ -214,13 +214,45 @@ func (h *AuthHandler) Setup(c *gin.Context) {
 		return
 	}
 
+	// Serialize first-run setup across all server instances. The initial
+	// count above is a fast path; this locked re-check is what prevents two
+	// concurrent requests from both creating an administrator.
+	tx, err := h.db.Begin(c.Request.Context())
+	if err != nil {
+		h.logger.Error("failed to begin setup transaction", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	defer tx.Rollback(c.Request.Context()) //nolint:errcheck
+
+	const setupLockID int64 = 0x426174746572 // "Batter"
+	if _, err := tx.Exec(c.Request.Context(), "SELECT pg_advisory_xact_lock($1)", setupLockID); err != nil {
+		h.logger.Error("failed to lock setup", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	if err := tx.QueryRow(c.Request.Context(), "SELECT count(*) FROM users").Scan(&count); err != nil {
+		h.logger.Error("failed to re-check users during setup", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	if count > 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "setup already completed"})
+		return
+	}
+
 	var userID string
-	err = h.db.QueryRow(c.Request.Context(),
+	err = tx.QueryRow(c.Request.Context(),
 		"INSERT INTO users (username, email, password_hash, display_name, role) VALUES ($1, $2, $3, $4, 'admin') RETURNING id",
 		req.Username, req.Email, hash, req.Username,
 	).Scan(&userID)
 	if err != nil {
 		h.logger.Error("failed to create admin user", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create user"})
+		return
+	}
+	if err := tx.Commit(c.Request.Context()); err != nil {
+		h.logger.Error("failed to commit admin setup", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create user"})
 		return
 	}

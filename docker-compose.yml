@@ -22,12 +22,16 @@ services:
       # Plain HTTP stays on this machine; everyone else comes in via caddy
       # (HTTPS), which browsers require for live video.
       - "${BATTER_PORT:-127.0.0.1:3000}:3000"
+      # Encrypted WebRTC video, shared by all authenticated peers.
+      - "${BATTER_RTC_PORT:-8189}:${BATTER_RTC_PORT:-8189}/udp"
       # The Go backend, for caddy, which sends /api and /ws straight to it
       # (video frames skip the Next.js proxy). Local only.
       - "127.0.0.1:${BATTER_API_PORT:-8080}:8080"
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-batter}:${POSTGRES_PASSWORD:-batter}@postgres:5432/${POSTGRES_DB:-batter}?sslmode=disable
       PORT: "8080"
+      BATTER_RTC_PORT: ${BATTER_RTC_PORT:-8189}
+      BATTER_RTC_IP: ${BATTER_RTC_IP:-}
       # Optional overrides; every one has a working default (see .env.example).
       JWT_SECRET: ${JWT_SECRET:-}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}

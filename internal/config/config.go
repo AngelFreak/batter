@@ -17,8 +17,10 @@ import (
 // Config holds all application configuration.
 type Config struct {
 	// Server
-	Port int
-	Host string
+	Port    int
+	RTCIP   string
+	RTCPort int
+	Host    string
 	// TrustedProxies lists proxy IPs/CIDRs whose X-Forwarded-For is believed
 	// when determining the client IP (rate limiting, audit log). nil trusts
 	// none: the TCP peer address is the client.
@@ -56,6 +58,8 @@ type Config struct {
 // Load reads configuration from environment variables.
 func Load() (*Config, error) {
 	cfg := &Config{
+		RTCIP:            getEnv("BATTER_RTC_IP", ""),
+		RTCPort:          getEnvInt("BATTER_RTC_PORT", 8189),
 		Port:             getEnvInt("PORT", 8080),
 		Host:             getEnv("HOST", "0.0.0.0"),
 		DatabaseURL:      getEnv("DATABASE_URL", "postgres://batter:batter@localhost:5432/batter?sslmode=disable"),
