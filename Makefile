@@ -1,10 +1,13 @@
-.PHONY: build run test test-vpn test-lan dev db-up db-down clean
+.PHONY: build scrcpy-server run test test-vpn test-lan dev db-up db-down clean
 
 BINARY=batter
 GO=go
 
 build:
 	$(GO) build -o bin/$(BINARY) ./cmd/batter
+
+scrcpy-server:
+	bash scripts/scrcpy/build.sh
 
 run: build
 	./bin/$(BINARY)

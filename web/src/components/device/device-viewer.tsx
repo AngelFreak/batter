@@ -44,6 +44,7 @@ export function DeviceViewer({ serial, onStreamLost, onLiveChange }: DeviceViewe
   const hadFrame = useRef(false);
   const [videoStatus, setVideoStatus] = useState('connecting');
   const [controlStatus, setControlStatus] = useState('connecting');
+  const [transport, setTransport] = useState('');
   const [fps, setFps] = useState(0);
   const [capturing, setCapturing] = useState(false);
   const [showFrame, setShowFrame] = useState(true);
@@ -80,8 +81,10 @@ export function DeviceViewer({ serial, onStreamLost, onLiveChange }: DeviceViewe
 
   // Header: report what the stream is doing, and clear it when we go away.
   useEffect(() => {
-    onLiveChangeRef.current?.({ video: videoStatus, control: controlStatus, fps, keysToPhone });
-  }, [videoStatus, controlStatus, fps, keysToPhone]);
+    const player = playerRef.current;
+    const retryRTC = videoStatus === 'streaming' && player?.canRetryRTC ? () => player.retryRTC() : undefined;
+    onLiveChangeRef.current?.({ video: videoStatus, control: controlStatus, fps, transport, keysToPhone, retryRTC });
+  }, [videoStatus, controlStatus, fps, transport, keysToPhone]);
   useEffect(() => () => onLiveChangeRef.current?.(null), []);
 
   // Keep the last frame: once video has played, a drop is "reconnecting", not a blank start.
@@ -106,7 +109,7 @@ export function DeviceViewer({ serial, onStreamLost, onLiveChange }: DeviceViewe
     const canvas = canvasRef.current;
 
     // Video player
-    const player = new DeviceVideoPlayer(canvas);
+    const player = new DeviceVideoPlayer(canvas, setTransport);
     playerRef.current = player;
     player.setOnStatusChange(setVideoStatus);
     player.setOnFpsUpdate(setFps);

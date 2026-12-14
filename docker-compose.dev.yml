@@ -1,0 +1,6 @@
+# Local Go development only. The production stack keeps Postgres internal.
+# Use with docker-compose.yml and a separate Compose project (see README).
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"

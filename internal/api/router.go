@@ -16,6 +16,7 @@ import (
 
 // RouterConfig holds dependencies for setting up routes.
 type RouterConfig struct {
+	RTC            *handlers.RTCServer
 	DeviceManager  *device.Manager
 	DB             *pgxpool.Pool
 	JWTManager     *auth.JWTManager
@@ -56,6 +57,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 	authHandler := handlers.NewAuthHandler(cfg.DB, cfg.JWTManager, cfg.Logger)
 	deviceHandler := handlers.NewDeviceHandler(cfg.DeviceManager, cfg.DB, cfg.LAN, cfg.Logger)
 	deviceWSHandler := handlers.NewDeviceWSHandler(cfg.DeviceManager, cfg.Logger, cfg.AllowedOrigins)
+	deviceWSHandler.RTC = cfg.RTC
 	userHandler := handlers.NewUserHandler(cfg.DB, cfg.Logger)
 	groupHandler := handlers.NewGroupHandler(cfg.DB, cfg.DeviceManager, cfg.Logger)
 	userGroupHandler := handlers.NewUserGroupHandler(cfg.DB, cfg.Logger)
@@ -78,7 +80,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 
 		// Protected routes
 		protected := v1.Group("")
-		protected.Use(middleware.Auth(cfg.JWTManager))
+		protected.Use(middleware.Auth(cfg.JWTManager, cfg.DB))
 		protected.Use(middleware.AuditLog(cfg.DB))
 		{
 			// Current user
@@ -213,7 +215,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, error) {
 
 	// WebSocket endpoints (JWT via query param)
 	wsGroup := r.Group("/ws")
-	wsGroup.Use(middleware.WSAuth(cfg.JWTManager))
+	wsGroup.Use(middleware.WSAuth(cfg.JWTManager, cfg.DB))
 	{
 		// Video: requires "view" permission
 		wsGroup.GET("/device/:serial/video",

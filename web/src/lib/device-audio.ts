@@ -119,6 +119,7 @@ export class DeviceAudioPlayer {
   async setMuted(muted: boolean): Promise<boolean> {
     if (muted) {
       this.muted = true;
+      this.syncMute();
       this.stopPlayback();
       void this.ctx?.suspend().catch(() => {});
       return true;
@@ -143,6 +144,7 @@ export class DeviceAudioPlayer {
       return false;
     }
     this.muted = false;
+    this.syncMute();
     if (this.state === "blocked") this.setState("available");
     return true;
   }
@@ -158,16 +160,27 @@ export class DeviceAudioPlayer {
     this.onStateChange?.(state, reason);
   }
 
+  private syncMute() {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(this.muted ? "mute" : "unmute");
+    }
+  }
+
   private open() {
     const token = getToken();
     const base =
       WS_BASE_URL ||
       `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}`;
-    const url = `${base}/ws/device/${encodeURIComponent(this.serial)}/audio?token=${encodeURIComponent(token || "")}`;
+    const url = `${base}/ws/device/${encodeURIComponent(this.serial)}/audio?token=${encodeURIComponent(token || "")}&muted=1`;
 
     const ws = new WebSocket(url);
     this.ws = ws;
     ws.binaryType = "arraybuffer";
+
+    // Start muted on the wire and account for unmute during the handshake.
+    ws.onopen = () => {
+      if (this.ws === ws && !this.muted) this.syncMute();
+    };
 
     // Handlers ignore events from sockets that have since been replaced.
     ws.onmessage = (event) => {

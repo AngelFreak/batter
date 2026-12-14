@@ -157,3 +157,51 @@ func TestAudioStreamWithoutSessionIs404(t *testing.T) {
 		t.Fatalf("dial without session: %v %v, want 404", resp, err)
 	}
 }
+
+func TestMutedAudioKeepsConfigAndResumes(t *testing.T) {
+	dev, url := startAudioTestServer(t)
+	dev.WriteAudioHeader(t, scrcpytest.CodecOpus)
+	conn := dialAudio(t, url+"?muted=1")
+	if !readStatus(t, conn).Available {
+		t.Fatal("missing audio status")
+	}
+	scrcpytest.WritePacket(t, dev.Audio, scrcpytest.FlagConfig, []byte("OpusHead"))
+	if _, _, err := conn.ReadMessage(); err != nil {
+		t.Fatal(err)
+	}
+	scrcpytest.WritePacket(t, dev.Audio, 20000, []byte("muted"))
+	// Config is a barrier: earlier audio must have been discarded.
+	scrcpytest.WritePacket(t, dev.Audio, scrcpytest.FlagConfig, []byte("config"))
+	for {
+		_, msg, err := conn.ReadMessage()
+		if err != nil || msg[0]&0x40 == 0 {
+			t.Fatalf("unexpected muted packet %x, %v", msg, err)
+		}
+		if string(msg[12:]) == "config" {
+			break
+		}
+	}
+	if err := conn.WriteMessage(ws.TextMessage, []byte("unmute")); err != nil {
+		t.Fatal(err)
+	}
+	// A pong confirms the preceding unmute was read before we send audio.
+	pong := make(chan struct{})
+	conn.SetPongHandler(func(string) error { close(pong); return nil })
+	if err := conn.WriteMessage(ws.PingMessage, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan []byte, 1)
+	go func() {
+		_, msg, _ := conn.ReadMessage()
+		got <- msg
+	}()
+	select {
+	case <-pong:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing pong")
+	}
+	scrcpytest.WritePacket(t, dev.Audio, 40000, []byte("playing"))
+	if msg := <-got; len(msg) < 12 || string(msg[12:]) != "playing" {
+		t.Fatalf("audio did not resume: %x", msg)
+	}
+}

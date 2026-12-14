@@ -6,6 +6,7 @@ import (
 
 	"github.com/XpertaDK/batter/internal/auth"
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
@@ -18,7 +19,7 @@ const (
 )
 
 // Auth returns middleware that validates JWT tokens from the Authorization header.
-func Auth(jwtManager *auth.JWTManager) gin.HandlerFunc {
+func Auth(jwtManager *auth.JWTManager, db *pgxpool.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		authHeader := c.GetHeader("Authorization")
 		if authHeader == "" {
@@ -38,15 +39,15 @@ func Auth(jwtManager *auth.JWTManager) gin.HandlerFunc {
 			return
 		}
 
-		c.Set(ContextKeyUserID, claims.UserID)
-		c.Set(ContextKeyUsername, claims.Username)
-		c.Set(ContextKeyRole, claims.Role)
+		if !setCurrentUser(c, db, claims.UserID) {
+			return
+		}
 		c.Next()
 	}
 }
 
 // WSAuth validates a JWT token from the ?token= query parameter for WebSocket connections.
-func WSAuth(jwtManager *auth.JWTManager) gin.HandlerFunc {
+func WSAuth(jwtManager *auth.JWTManager, db *pgxpool.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		token := c.Query("token")
 		if token == "" {
@@ -60,11 +61,33 @@ func WSAuth(jwtManager *auth.JWTManager) gin.HandlerFunc {
 			return
 		}
 
-		c.Set(ContextKeyUserID, claims.UserID)
-		c.Set(ContextKeyUsername, claims.Username)
-		c.Set(ContextKeyRole, claims.Role)
+		if !setCurrentUser(c, db, claims.UserID) {
+			return
+		}
 		c.Next()
 	}
+}
+
+// setCurrentUser loads authorization state from the database instead of
+// trusting the role embedded in an access token for its entire lifetime.
+// Disabling/deleting an account or changing its role therefore takes effect on
+// the next HTTP request or WebSocket handshake.
+func setCurrentUser(c *gin.Context, db *pgxpool.Pool, userID string) bool {
+	var username, role string
+	var active bool
+	err := db.QueryRow(c.Request.Context(),
+		"SELECT username, role, is_active FROM users WHERE id = $1",
+		userID,
+	).Scan(&username, &role, &active)
+	if err != nil || !active {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "account disabled or unavailable"})
+		return false
+	}
+
+	c.Set(ContextKeyUserID, userID)
+	c.Set(ContextKeyUsername, username)
+	c.Set(ContextKeyRole, role)
+	return true
 }
 
 // RequireRole returns middleware that checks for a minimum role.

@@ -449,8 +449,9 @@ func (h *DeviceHandler) DeleteDevice(c *gin.Context) {
 
 // StartSessionRequest represents a request to start a scrcpy session.
 type StartSessionRequest struct {
-	MaxSize int `json:"max_size"`
-	MaxFPS  int `json:"max_fps"`
+	Quality string `json:"quality"`
+	MaxSize int    `json:"max_size"`
+	MaxFPS  int    `json:"max_fps"`
 }
 
 // StartSession starts a scrcpy session for a device.
@@ -462,10 +463,16 @@ func (h *DeviceHandler) StartSession(c *gin.Context) {
 		req = StartSessionRequest{}
 	}
 
-	session, err := h.deviceManager.StartSession(c.Request.Context(), serial, device.SessionOptions{
-		MaxSize: req.MaxSize,
-		MaxFPS:  req.MaxFPS,
-	})
+	opts := device.SessionOptions{MaxSize: req.MaxSize, MaxFPS: req.MaxFPS}
+	if req.Quality != "" {
+		q, err := device.ParseQuality(req.Quality)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		opts = device.FullOptions(q)
+	}
+	session, err := h.deviceManager.StartSession(c.Request.Context(), serial, opts)
 	if err != nil {
 		h.logger.Error("failed to start session", "serial", serial, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -497,7 +504,7 @@ func (h *DeviceHandler) StopSession(c *gin.Context) {
 
 // UpgradeSessionRequest is the optional body of POST .../session/upgrade.
 type UpgradeSessionRequest struct {
-	// Quality is low, medium or high (default medium).
+	// Quality is mobile, low, medium or high (default medium).
 	Quality string `json:"quality"`
 	// Change marks a viewer that is already watching switching level, so
 	// it isn't counted as another full-quality viewer.

@@ -46,6 +46,10 @@ const (
 	ControlTypeSetScreenPowerMode = 10
 	ControlTypeRotateDevice       = 11
 	ControlTypeResetVideo         = 17 // scrcpy 3.0+
+
+	// Only sent after a Batter server has advertised support.
+	ControlTypeSetVideoBitRate = 128
+	ControlTypeRequestSync     = 129
 )
 
 // Clipboard copy-key constants for EncodeGetClipboard.
@@ -204,4 +208,9 @@ func EncodeSetClipboard(sequence uint64, text string, paste bool) []byte {
 // Format: type(1) + copyKey(1)
 func EncodeGetClipboard(copyKey uint8) []byte {
 	return []byte{ControlTypeGetClipboard, copyKey}
+}
+
+// EncodeVideoBitRate sets a live encoder target in bits per second.
+func EncodeVideoBitRate(rate int) []byte {
+	return binary.BigEndian.AppendUint32([]byte{ControlTypeSetVideoBitRate}, uint32(rate))
 }

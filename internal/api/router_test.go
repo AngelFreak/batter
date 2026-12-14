@@ -266,6 +266,61 @@ func (e *testEnv) role(t *testing.T, user string) string {
 	return role
 }
 
+func TestAuthUsesCurrentAccountState(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	adminID := env.users["admin"]
+	token, err := env.jwt.GenerateToken(adminID, "admin", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/users", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		env.router.ServeHTTP(w, req)
+		return w
+	}
+
+	if _, err := env.db.Exec(ctx, "UPDATE users SET role = 'viewer' WHERE id = $1", adminID); err != nil {
+		t.Fatal(err)
+	}
+	if w := request(); w.Code != http.StatusForbidden {
+		t.Fatalf("old admin token after downgrade: status %d, want 403; body: %s", w.Code, w.Body.String())
+	}
+
+	if _, err := env.db.Exec(ctx, "UPDATE users SET is_active = false WHERE id = $1", adminID); err != nil {
+		t.Fatal(err)
+	}
+	if w := request(); w.Code != http.StatusUnauthorized {
+		t.Fatalf("token after account disable: status %d, want 401; body: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestPasswordResetRevokesRefreshSessions(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	targetID := env.users["viewer"]
+	if _, err := env.db.Exec(ctx, `
+		INSERT INTO auth_sessions (user_id, refresh_token_hash, expires_at)
+		VALUES ($1, 'test-refresh-hash', now() + interval '1 day')
+	`, targetID); err != nil {
+		t.Fatal(err)
+	}
+
+	w := env.do(t, "admin", http.MethodPut, "/api/v1/users/"+targetID+"/password", `{"new_password":"new-password"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("password reset: status %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+	var sessions int
+	if err := env.db.QueryRow(ctx, "SELECT count(*) FROM auth_sessions WHERE user_id = $1", targetID).Scan(&sessions); err != nil {
+		t.Fatal(err)
+	}
+	if sessions != 0 {
+		t.Fatalf("refresh sessions after password reset = %d, want 0", sessions)
+	}
+}
+
 func TestDeviceRoutesEnforcePermissionLevels(t *testing.T) {
 	env := newTestEnv(t)
 	base := "/api/v1/devices/" + testSerial
